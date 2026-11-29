@@ -1,0 +1,211 @@
+import { TwgHealthStatus } from '../db/types';
+
+export interface ConfluenceContextDoc {
+  ari: string;
+  url: string;
+  title: string;
+  excerpt: string;
+  lastUpdatedAt: string | null;
+  owner: string | null;
+}
+
+export interface LoomTranscriptMatch {
+  videoAri: string;
+  url: string;
+  timestampedUrl: string;
+  title: string;
+  speakerName: string | null;
+  timestampSec: number;
+  phraseValue: string;
+  recordedAt: string | null;
+}
+
+export interface RoadmapContextItem {
+  ari: string;
+  key: string;
+  url: string;
+  summary: string;
+  status: string;
+  dueDate: string | null;
+  sprintEndDate: string | null;
+  goalTargetDate: string | null;
+  assigneeAccountId: string | null;
+  assigneeDisplayName: string | null;
+}
+
+export interface CandidateSme {
+  accountId: string;
+  displayName: string;
+  ownershipReason: string;
+}
+
+export interface ContextDiagnostics {
+  twgAttempted: boolean;
+  twgSilentOmissionDetected: boolean;
+  fallbackUsed: boolean;
+  latencyMs: number;
+  warnings: string[];
+}
+
+export interface ContextBundle {
+  issueKey: string;
+  keywords: string[];
+  confluenceDocs: ConfluenceContextDoc[];
+  loomTranscripts: LoomTranscriptMatch[];
+  roadmapItems: RoadmapContextItem[];
+  candidateSmes: CandidateSme[];
+  providerHealth: TwgHealthStatus;
+  diagnostics: ContextDiagnostics;
+}
+
+export interface ContextQueryInput {
+  issueKey: string;
+  questionText: string;
+  category?: string | null;
+  projectKey?: string | null;
+  approvedSpaces?: string[];
+  loomVideoIds?: string[];
+  maxResultsPerSource?: number;
+}
+
+export interface ContextProvider {
+  getContext(input: ContextQueryInput): Promise<ContextBundle>;
+}
+
+const STOP_WORDS = new Set([
+  'a',
+  'an',
+  'and',
+  'are',
+  'as',
+  'at',
+  'be',
+  'by',
+  'can',
+  'do',
+  'does',
+  'for',
+  'from',
+  'has',
+  'have',
+  'how',
+  'in',
+  'is',
+  'it',
+  'its',
+  'must',
+  'of',
+  'on',
+  'or',
+  'our',
+  'please',
+  'provide',
+  'required',
+  'support',
+  'supported',
+  'that',
+  'the',
+  'their',
+  'this',
+  'to',
+  'we',
+  'what',
+  'when',
+  'where',
+  'which',
+  'will',
+  'with',
+  'you',
+  'your'
+]);
+
+const JQL_CQL_RESERVED_OPERATORS = new Set([
+  'AND',
+  'OR',
+  'NOT',
+  'IN',
+  'IS',
+  'EMPTY',
+  'NULL',
+  'ORDER',
+  'BY',
+  'ASC',
+  'DESC',
+  'WAS',
+  'CHANGED'
+]);
+
+/**
+ * Extracts up to 5 sanitized, high-signal alphanumeric keywords from untrusted
+ * RFP text so JQL/CQL searches cannot be broken or injected.
+ */
+export function extractSearchKeywords(
+  questionText: string,
+  category?: string | null
+): string[] {
+  const combined = `${category ?? ''} ${questionText}`;
+  const rawTokens = combined.match(/[A-Za-z0-9][A-Za-z0-9_-]{1,31}/g) ?? [];
+  const seen = new Set<string>();
+  const keywords: string[] = [];
+
+  for (const token of rawTokens) {
+    const lower = token.toLowerCase();
+    const upper = token.toUpperCase();
+    if (
+      STOP_WORDS.has(lower) ||
+      JQL_CQL_RESERVED_OPERATORS.has(upper) ||
+      /^\d+$/.test(token)
+    ) {
+      continue;
+    }
+    if (!seen.has(lower)) {
+      seen.add(lower);
+      keywords.push(token);
+      if (keywords.length >= 5) {
+        break;
+      }
+    }
+  }
+
+  return keywords;
+}
+
+/**
+ * Strips quotes, backslashes, and control characters for safe inclusion inside
+ * double-quoted JQL/CQL string literals.
+ */
+export function escapeQueryLiteral(term: string): string {
+  return term.replace(/["\\\r\n\t\0]/g, ' ').trim();
+}
+
+export function formatTimestampedLoomUrl(
+  url: string,
+  timestampSec: number | null | undefined
+): string {
+  const cleanUrl = url.trim();
+  if (!cleanUrl) {
+    return '';
+  }
+  const wholeSec =
+    typeof timestampSec === 'number' && Number.isFinite(timestampSec) && timestampSec > 0
+      ? Math.floor(timestampSec)
+      : 0;
+  if (wholeSec === 0) {
+    return cleanUrl;
+  }
+  const separator = cleanUrl.includes('?') ? '&' : '?';
+  return `${cleanUrl}${separator}t=${wholeSec}`;
+}
+
+export function dedupeByKey<T>(items: T[], getKey: (item: T) => string): T[] {
+  const seen = new Set<string>();
+  const result: T[] = [];
+  for (const item of items) {
+    const key = getKey(item);
+    if (!seen.has(key)) {
+      seen.add(key);
+      result.push(item);
+    }
+  }
+  return result;
+}

@@ -101,6 +101,7 @@ permissions:
     - write:jira-work
     - read:jira-user
     - read:confluence-content.summary
+    - search:confluence
     - read:graph:user:atlassian
     - read:graph:team:atlassian
     - storage:app

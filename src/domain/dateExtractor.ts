@@ -36,7 +36,8 @@ const MONTH_ALTERNATION = Object.keys(MONTH_NAME_MAP)
   .sort((a, b) => b.length - a.length)
   .join('|');
 
-const ISO_DATE_RE = /\b(20\d{2})[-/](0?[1-9]|1[0-2])[-/](0?[1-9]|[12]\d|3[01])\b/;
+const ISO_DATE_RE =
+  /\b(20\d{2})[-/](0?[1-9]|1[0-2])[-/](0?[1-9]|[12]\d|3[01])(?=\b|T\d{2}:\d{2})/;
 const MONTH_DAY_YEAR_RE = new RegExp(
   `\\b(${MONTH_ALTERNATION})\\.?\\s+(0?[1-9]|[12]\\d|3[01])(?:st|nd|rd|th)?(?:,|\\s)+?(20\\d{2})\\b`,
   'i'
