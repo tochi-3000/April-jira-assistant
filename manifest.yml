@@ -73,6 +73,9 @@ modules:
     - key: schema-migration-consumer
       queue: schema-migration-queue
       function: schema-migration-fn
+    - key: rfp-parse-consumer
+      queue: rfp-parse-queue
+      function: rfp-parse-fn
 
   function:
     - key: panel-resolver
@@ -84,6 +87,9 @@ modules:
     - key: schema-migration-fn
       handler: index.schemaMigrationConsumerHandler
       timeoutSeconds: 900
+    - key: rfp-parse-fn
+      handler: index.parseRfpConsumerHandler
+      timeoutSeconds: 900
 
 resources:
   - key: main-ui
@@ -92,6 +98,7 @@ resources:
 permissions:
   scopes:
     - read:jira-work
+    - write:jira-work
     - read:jira-user
     - read:confluence-content.summary
     - read:graph:user:atlassian

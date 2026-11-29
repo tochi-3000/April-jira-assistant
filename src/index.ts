@@ -3,21 +3,37 @@ import { AsyncEvent, InvocationError } from '@forge/events';
 import Resolver from '@forge/resolver';
 import sql from '@forge/sql';
 import { logger } from './config/logger';
+import { handleParseRfpConsumer } from './consumers/parseRfpConsumer';
 import {
   handleLifecycleMigrationTrigger,
   handleSchemaMigrationConsumer,
   SchemaMigrationEventBody
 } from './consumers/schemaMigrationConsumer';
 import { ensureMigrated } from './db/migrations';
+import { rfpRepository } from './db/rfpRepository';
+import { RfpRunRecord } from './db/types';
 import {
+  EnqueueExistingAttachmentInputSchema,
   ForgeSqlProbeResult,
+  GetRfpRunStatusInputSchema,
   HealthCheckInputSchema,
   IssueKeySchema,
   JiraProbeResult,
+  ListIssueAttachmentsInputSchema,
   OverallPhase0Status,
-  Phase0DiagnosticResult
+  Phase0DiagnosticResult,
+  UploadAndEnqueueRfpInputSchema
 } from './domain/schemas';
 import { probeTeamworkGraph } from './providers/teamworkGraphProbe';
+import {
+  enqueueExistingAttachment,
+  EnqueueRfpResult,
+  JiraAttachmentSummary,
+  listIssueRfpAttachments,
+  ParseRfpEventBody,
+  RfpIngestionError,
+  uploadAndEnqueueRfp
+} from './services/rfpIngestionService';
 
 interface JiraMyselfResponse {
   accountId?: string;
@@ -201,6 +217,185 @@ resolver.define<void, Phase0DiagnosticResult>('runPhase0Diagnostics', async ({ c
   };
 });
 
+function resolveResolverIssueKey(
+  explicitIssueKey: string | undefined,
+  contextExtension: unknown
+): string | null {
+  const extension = contextExtension as ForgeResolverExtension | undefined;
+  const candidate = explicitIssueKey ?? extension?.issue?.key;
+  if (!candidate) {
+    return null;
+  }
+  const parsed = IssueKeySchema.safeParse(candidate);
+  return parsed.success ? parsed.data : null;
+}
+
+function resolveResolverAccountId(accountId: unknown): string | null {
+  return typeof accountId === 'string' && accountId.trim().length > 0
+    ? accountId.trim()
+    : null;
+}
+
+type ResolverResult<T> =
+  | ({ ok: true } & T)
+  | { ok: false; errorCode: string; error: string };
+
+resolver.define<unknown, ResolverResult<{ issueKey: string; attachments: JiraAttachmentSummary[] }>>(
+  'listIssueAttachments',
+  async ({ payload, context }) => {
+    const parsed = ListIssueAttachmentsInputSchema.safeParse(payload ?? {});
+    if (!parsed.success) {
+      return {
+        ok: false,
+        errorCode: 'INVALID_INPUT',
+        error: parsed.error.issues.map((i) => i.message).join('; ')
+      };
+    }
+
+    const issueKey = resolveResolverIssueKey(parsed.data.issueKey, context.extension);
+    if (!issueKey) {
+      return {
+        ok: false,
+        errorCode: 'MISSING_ISSUE_KEY',
+        error: 'A valid Jira issueKey is required.'
+      };
+    }
+
+    try {
+      const attachments = await listIssueRfpAttachments(issueKey);
+      return { ok: true, issueKey, attachments };
+    } catch (error) {
+      if (error instanceof RfpIngestionError) {
+        return { ok: false, errorCode: error.code, error: error.message };
+      }
+      logger.error('resolver_list_attachments_failed', { issueKey, error });
+      return {
+        ok: false,
+        errorCode: 'INTERNAL_ERROR',
+        error: 'Failed to list attachments for this Jira issue.'
+      };
+    }
+  }
+);
+
+resolver.define<unknown, ResolverResult<EnqueueRfpResult>>(
+  'enqueueExistingAttachment',
+  async ({ payload, context }) => {
+    const parsed = EnqueueExistingAttachmentInputSchema.safeParse(payload);
+    if (!parsed.success) {
+      return {
+        ok: false,
+        errorCode: 'INVALID_INPUT',
+        error: parsed.error.issues.map((i) => i.message).join('; ')
+      };
+    }
+
+    const issueKey = resolveResolverIssueKey(parsed.data.issueKey, context.extension);
+    const accountId = resolveResolverAccountId(context.accountId);
+    if (!issueKey || !accountId) {
+      return {
+        ok: false,
+        errorCode: 'UNAUTHENTICATED_OR_MISSING_CONTEXT',
+        error: 'Valid Jira issueKey and authenticated user context are required.'
+      };
+    }
+
+    try {
+      const result = await enqueueExistingAttachment({
+        issueKey,
+        attachmentId: parsed.data.attachmentId,
+        accountId,
+        columnOverrides: parsed.data.columnOverrides
+      });
+      return { ok: true, ...result };
+    } catch (error) {
+      if (error instanceof RfpIngestionError) {
+        return { ok: false, errorCode: error.code, error: error.message };
+      }
+      logger.error('resolver_enqueue_existing_failed', { issueKey, error });
+      return {
+        ok: false,
+        errorCode: 'INTERNAL_ERROR',
+        error: 'Failed to enqueue existing attachment for parsing.'
+      };
+    }
+  }
+);
+
+resolver.define<unknown, ResolverResult<EnqueueRfpResult>>(
+  'uploadAndEnqueueRfp',
+  async ({ payload, context }) => {
+    const parsed = UploadAndEnqueueRfpInputSchema.safeParse(payload);
+    if (!parsed.success) {
+      return {
+        ok: false,
+        errorCode: 'INVALID_INPUT',
+        error: parsed.error.issues.map((i) => i.message).join('; ')
+      };
+    }
+
+    const issueKey = resolveResolverIssueKey(parsed.data.issueKey, context.extension);
+    const accountId = resolveResolverAccountId(context.accountId);
+    if (!issueKey || !accountId) {
+      return {
+        ok: false,
+        errorCode: 'UNAUTHENTICATED_OR_MISSING_CONTEXT',
+        error: 'Valid Jira issueKey and authenticated user context are required.'
+      };
+    }
+
+    try {
+      const result = await uploadAndEnqueueRfp({
+        issueKey,
+        fileName: parsed.data.fileName,
+        contentBase64: parsed.data.contentBase64,
+        mimeType: parsed.data.mimeType,
+        accountId,
+        columnOverrides: parsed.data.columnOverrides
+      });
+      return { ok: true, ...result };
+    } catch (error) {
+      if (error instanceof RfpIngestionError) {
+        return { ok: false, errorCode: error.code, error: error.message };
+      }
+      logger.error('resolver_upload_enqueue_failed', { issueKey, error });
+      return {
+        ok: false,
+        errorCode: 'INTERNAL_ERROR',
+        error: 'Failed to upload and enqueue RFP spreadsheet.'
+      };
+    }
+  }
+);
+
+resolver.define<unknown, ResolverResult<{ run: RfpRunRecord }>>(
+  'getRfpRunStatus',
+  async ({ payload, context }) => {
+    const parsed = GetRfpRunStatusInputSchema.safeParse(payload);
+    if (!parsed.success) {
+      return {
+        ok: false,
+        errorCode: 'INVALID_INPUT',
+        error: parsed.error.issues.map((i) => i.message).join('; ')
+      };
+    }
+
+    await ensureMigrated();
+    const run = await rfpRepository.getRunById(parsed.data.runId);
+    const contextIssueKey = resolveResolverIssueKey(undefined, context.extension);
+
+    if (!run || (contextIssueKey && run.issue_key !== contextIssueKey)) {
+      return {
+        ok: false,
+        errorCode: 'NOT_FOUND',
+        error: `RFP run ${parsed.data.runId} was not found.`
+      };
+    }
+
+    return { ok: true, run };
+  }
+);
+
 export const panelResolverHandler = resolver.getDefinitions();
 
 export async function healthCheckActionHandler(payload: unknown): Promise<{
@@ -253,4 +448,10 @@ export async function schemaMigrationConsumerHandler(
   event: AsyncEvent<SchemaMigrationEventBody>
 ): Promise<void | InvocationError> {
   return handleSchemaMigrationConsumer(event);
+}
+
+export async function parseRfpConsumerHandler(
+  event: AsyncEvent<ParseRfpEventBody>
+): Promise<void | InvocationError> {
+  return handleParseRfpConsumer(event);
 }
