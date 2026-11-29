@@ -1,0 +1,24 @@
+{
+  "name": "deal-desk-verifier",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Context-Aware Deal Desk & RFP Verifier for Codegeist 2026",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build:ui": "npm --prefix static/deal-desk-panel run build",
+    "test": "vitest run",
+    "lint:forge": "forge lint"
+  },
+  "dependencies": {
+    "@forge/api": "^8.5.1",
+    "@forge/events": "^3.0.11",
+    "@forge/resolver": "^2.0.2",
+    "@forge/sql": "^4.0.11",
+    "zod": "^3.24.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0",
+    "vitest": "^3.0.0"
+  }
+}

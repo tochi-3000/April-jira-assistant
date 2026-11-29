@@ -1,0 +1,8 @@
+node_modules/
+static/deal-desk-panel/node_modules/
+static/deal-desk-panel/dist/
+.env
+.env.*
+*.log
+coverage/
+build-plan.md
