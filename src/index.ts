@@ -2,6 +2,11 @@ import api, { route } from '@forge/api';
 import { AsyncEvent, InvocationError } from '@forge/events';
 import Resolver from '@forge/resolver';
 import sql from '@forge/sql';
+import { handleCheckDealCommitments } from './actions/checkDealCommitmentsAction';
+import { handleEscalateQuestionToSme } from './actions/escalateQuestionToSmeAction';
+import { handleGetRfpBatch } from './actions/getRfpBatchAction';
+import { handleRetrieveGroundedContext } from './actions/retrieveGroundedContextAction';
+import { handleSaveRfpDraft } from './actions/saveRfpDraftAction';
 import { logger } from './config/logger';
 import { handleParseRfpConsumer } from './consumers/parseRfpConsumer';
 import {
@@ -454,4 +459,39 @@ export async function parseRfpConsumerHandler(
   event: AsyncEvent<ParseRfpEventBody>
 ): Promise<void | InvocationError> {
   return handleParseRfpConsumer(event);
+}
+
+export async function getRfpBatchActionHandler(
+  payload: unknown,
+  context?: unknown
+) {
+  return handleGetRfpBatch(payload, context);
+}
+
+export async function retrieveGroundedContextActionHandler(
+  payload: unknown,
+  context?: unknown
+) {
+  return handleRetrieveGroundedContext(payload, context);
+}
+
+export async function saveRfpDraftActionHandler(
+  payload: unknown,
+  context?: unknown
+) {
+  return handleSaveRfpDraft(payload, context);
+}
+
+export async function escalateQuestionToSmeActionHandler(
+  payload: unknown,
+  context?: unknown
+) {
+  return handleEscalateQuestionToSme(payload, context);
+}
+
+export async function checkDealCommitmentsActionHandler(
+  payload: unknown,
+  context?: unknown
+) {
+  return handleCheckDealCommitments(payload, context);
 }

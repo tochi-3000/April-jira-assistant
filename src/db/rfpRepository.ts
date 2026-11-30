@@ -1338,6 +1338,42 @@ export class RfpRepository {
     }
   }
 
+  async updateQuestionConflictSnapshot(
+    questionId: string,
+    snapshot: {
+      conflictFlag: boolean;
+      conflictDetail: string | null;
+      blockingItemKey: string | null;
+    }
+  ): Promise<boolean> {
+    const startedAt = Date.now();
+    const normalizedId = assertNonEmptyString(questionId, 'questionId');
+
+    try {
+      const result = await this.db
+        .prepare<UpdateQueryResponse>(
+          `UPDATE rfp_questions
+           SET conflict_flag = ?,
+               conflict_detail = ?,
+               blocking_item_key = ?
+           WHERE id = ? AND status != 'APPROVED'`
+        )
+        .bindParams(
+          snapshot.conflictFlag ? 1 : 0,
+          snapshot.conflictDetail,
+          snapshot.blockingItemKey,
+          normalizedId
+        )
+        .execute();
+
+      return getAffectedRows(result.rows) > 0;
+    } catch (error) {
+      return this.rethrowDbError('rfp_question_conflict_snapshot_failed', error, startedAt, {
+        questionId: normalizedId
+      });
+    }
+  }
+
   async deleteQuestionsByRun(runId: string): Promise<number> {
     const startedAt = Date.now();
     const normalizedRunId = assertNonEmptyString(runId, 'runId');

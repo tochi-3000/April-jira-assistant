@@ -419,6 +419,28 @@ class InMemoryForgeSqlExecutor implements SqlExecutor {
       return makeUpdateResult(1) as unknown as Result<T>;
     }
 
+    if (/^UPDATE rfp_questions SET conflict_flag = \?, conflict_detail = \?, blocking_item_key = \?/i.test(normalized)) {
+      const [conflictFlag, conflictDetail, blockingItemKey, questionId] = params as [
+        number | boolean,
+        string | null,
+        string | null,
+        string
+      ];
+      const existing = this.questions.get(questionId);
+      if (!existing || existing.status === 'APPROVED') {
+        return makeUpdateResult(0) as unknown as Result<T>;
+      }
+
+      this.questions.set(questionId, {
+        ...existing,
+        conflict_flag: Boolean(conflictFlag),
+        conflict_detail: conflictDetail,
+        blocking_item_key: blockingItemKey,
+        updated_at: this.nextIso()
+      });
+      return makeUpdateResult(1) as unknown as Result<T>;
+    }
+
     if (/^DELETE FROM rfp_citations WHERE question_id = \?/i.test(normalized)) {
       const questionId = String(params[0]);
       let deleted = 0;

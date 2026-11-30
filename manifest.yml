@@ -36,7 +36,14 @@ modules:
         - rfp-triage-skill
       actions:
         - health-check-context
+        - get-rfp-batch
+        - retrieve-grounded-context
+        - save-rfp-draft
+        - escalate-question-to-sme
+        - check-deal-commitments
       conversationStarters:
+        - Draft grounded responses for all pending RFP questions on this ticket
+        - Check which active Deal Desk deals depend on our engineering roadmap
         - Verify workspace context for this Deal Desk ticket
 
   rovo:skill:
@@ -46,11 +53,18 @@ modules:
       dependencies:
         tools:
           - health-check-context
+          - get-rfp-batch
+          - retrieve-grounded-context
+          - save-rfp-draft
+          - escalate-question-to-sme
+          - check-deal-commitments
 
   rovo:mcp:
     - key: deal-desk-mcp
       name: Deal Desk Verifier MCP
       tools:
+        - check-deal-commitments
+        - retrieve-grounded-context
         - health-check-context
 
   action:
@@ -66,6 +80,101 @@ modules:
           type: string
           required: true
           description: The Jira issue key (for example DEAL-1) to inspect.
+    - key: get-rfp-batch
+      name: Get Pending RFP Questions Batch
+      function: get-rfp-batch-fn
+      actionVerb: GET
+      description: Fetches the next batch of PENDING RFP questions for a Jira Deal Desk issue wrapped in untrusted_rfp_row XML delimiters, plus remaining pending count.
+      inputs:
+        issueKey:
+          title: Jira Issue Key
+          type: string
+          required: true
+          description: The Jira Deal Desk issue key (for example DEAL-1).
+        batchSize:
+          title: Batch Size
+          type: integer
+          required: false
+          description: Number of pending questions to fetch in this batch (1 to 10, default 5).
+    - key: retrieve-grounded-context
+      name: Retrieve Grounded Context
+      function: retrieve-context-fn
+      actionVerb: GET
+      description: Queries Confluence, timestamped Loom transcripts, and Jira roadmap items via Teamwork Graph (with REST fallback) and computes deterministic roadmap date conflicts.
+      inputs:
+        questionId:
+          title: RFP Question ID
+          type: string
+          required: true
+          description: The UUID/ID of the RFP question row to ground.
+        projectKey:
+          title: Roadmap Project Key
+          type: string
+          required: false
+          description: Optional Jira roadmap project key (for example ENG) to scope fallback searches.
+    - key: save-rfp-draft
+      name: Save Grounded RFP Draft
+      function: save-rfp-draft-fn
+      actionVerb: UPDATE
+      description: Verifies citedSourceAris against retrieved evidence, computes server-side confidence score, saves the draft answer and citations, and logs an audit entry.
+      inputs:
+        questionId:
+          title: RFP Question ID
+          type: string
+          required: true
+          description: The ID of the RFP question row being drafted.
+        draftAnswer:
+          title: Draft Answer
+          type: string
+          required: true
+          description: The grounded draft response to save for human review.
+        citedSourceAris:
+          title: Cited Source ARIs
+          type: string
+          required: true
+          description: JSON array string (for example '["ari:cloud:confluence:..."]') or comma-separated list of exact sourceAri values returned by retrieve-grounded-context.
+        reasoningNote:
+          title: Reasoning Note
+          type: string
+          required: false
+          description: Brief audit note summarizing evidence or conflict findings.
+    - key: escalate-question-to-sme
+      name: Escalate Question to SME
+      function: escalate-sme-fn
+      actionVerb: CREATE
+      description: Resolves the domain SME via Teamwork Graph ownership edges (or project lead), creates a Jira Subtask with a 60-second Loom recording prompt, and marks the question ESCALATED.
+      inputs:
+        questionId:
+          title: RFP Question ID
+          type: string
+          required: true
+          description: The ID of the RFP question row requiring SME verification.
+        reason:
+          title: Escalation Reason
+          type: string
+          required: true
+          description: Concise explanation of why SME verification or a Loom recording is needed.
+    - key: check-deal-commitments
+      name: Check Active Deal Commitments
+      function: check-commitments-fn
+      actionVerb: GET
+      description: Returns active Deal Desk RFP questions referencing a Jira project or epic, including buyer requested dates and deterministic roadmap conflicts.
+      inputs:
+        projectKey:
+          title: Jira Project Key
+          type: string
+          required: false
+          description: Jira roadmap project key (for example ENG).
+        epicKey:
+          title: Jira Epic Key
+          type: string
+          required: false
+          description: Specific Jira Epic or issue key (for example ENG-42).
+        limit:
+          title: Result Limit
+          type: integer
+          required: false
+          description: Maximum number of commitment rows to return (1 to 50, default 25).
 
   sql:
     - key: main
@@ -91,6 +200,16 @@ modules:
       handler: index.panelResolverHandler
     - key: action-handler
       handler: index.healthCheckActionHandler
+    - key: get-rfp-batch-fn
+      handler: index.getRfpBatchActionHandler
+    - key: retrieve-context-fn
+      handler: index.retrieveGroundedContextActionHandler
+    - key: save-rfp-draft-fn
+      handler: index.saveRfpDraftActionHandler
+    - key: escalate-sme-fn
+      handler: index.escalateQuestionToSmeActionHandler
+    - key: check-commitments-fn
+      handler: index.checkDealCommitmentsActionHandler
     - key: lifecycle-trigger-fn
       handler: index.lifecycleMigrationTriggerHandler
     - key: schema-migration-fn
