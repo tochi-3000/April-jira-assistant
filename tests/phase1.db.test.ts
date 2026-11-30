@@ -15,15 +15,17 @@ import {
   runSchemaMigrations,
   SCHEMA_MIGRATIONS
 } from '../src/db/migrations';
-import { normalizePagination, RfpRepository } from '../src/db/rfpRepository';
+import { normalizePagination, RfpRepository, toMySqlUtcTimestamp } from '../src/db/rfpRepository';
 import {
   ApprovalAuditLogRecord,
+  DealCommitmentRecord,
   DEFAULT_PAGE_LIMIT,
   MAX_PAGE_LIMIT,
   RepositoryError,
   Result,
   RfpCitationRecord,
   RfpQuestionRecord,
+  RfpRetrievedEvidenceRecord,
   RfpRunRecord,
   SqlExecutor,
   SqlPreparedStatement,
@@ -49,13 +51,24 @@ function makeUpdateResult(affectedRows: number): Result<UpdateQueryResponse> {
   };
 }
 
+const MYSQL_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/;
+
+function assertMySqlTimestampOrNull(value: string | null, context: string): void {
+  if (value !== null && !MYSQL_TIMESTAMP_RE.test(value)) {
+    throw new Error(`Error 1292: Incorrect datetime value '${value}' for ${context}`);
+  }
+}
+
 class InMemoryForgeSqlExecutor implements SqlExecutor {
   readonly recorded: RecordedQuery[] = [];
   readonly migrations: Array<{ id: number; name: string; migratedAt: Date }> = [];
   readonly tables = new Set<string>();
+  readonly columns = new Map<string, Set<string>>();
+  readonly indexes = new Set<string>();
   readonly runs = new Map<string, RfpRunRecord>();
   readonly questions = new Map<string, RfpQuestionRecord>();
   readonly citations = new Map<string, RfpCitationRecord>();
+  readonly retrievedEvidence = new Map<string, RfpRetrievedEvidenceRecord>();
   readonly auditLogs = new Map<string, ApprovalAuditLogRecord>();
   private migrationSeq = 1;
   private nowTick = 1_700_000_000_000;
@@ -82,6 +95,22 @@ class InMemoryForgeSqlExecutor implements SqlExecutor {
     const createMatch = /CREATE TABLE IF NOT EXISTS\s+([a-zA-Z0-9_]+)/i.exec(query);
     if (createMatch?.[1]) {
       this.tables.add(createMatch[1]);
+      return { rows: [] as unknown as Result<T>['rows'] };
+    }
+
+    const alterMatch = /ALTER TABLE\s+([a-zA-Z0-9_]+)\s+ADD COLUMN\s+([a-zA-Z0-9_]+)/i.exec(
+      query
+    );
+    if (alterMatch?.[1] && alterMatch[2]) {
+      const cols = this.columns.get(alterMatch[1]) ?? new Set<string>();
+      cols.add(alterMatch[2]);
+      this.columns.set(alterMatch[1], cols);
+      return { rows: [] as unknown as Result<T>['rows'] };
+    }
+
+    const indexMatch = /CREATE INDEX\s+([a-zA-Z0-9_]+)\s+ON/i.exec(query);
+    if (indexMatch?.[1]) {
+      this.indexes.add(indexMatch[1]);
       return { rows: [] as unknown as Result<T>['rows'] };
     }
 
@@ -242,6 +271,7 @@ class InMemoryForgeSqlExecutor implements SqlExecutor {
           confidence_score: null,
           conflict_flag: false,
           conflict_detail: null,
+          blocking_item_key: null,
           status: 'PENDING',
           escalation_issue_key: null,
           escalation_sme_id: null,
@@ -251,6 +281,20 @@ class InMemoryForgeSqlExecutor implements SqlExecutor {
         inserted += 1;
       }
       return makeUpdateResult(inserted) as unknown as Result<T>;
+    }
+
+    if (/^SELECT COUNT\(\*\) AS total FROM rfp_questions WHERE run_id = \? AND status = \?/i.test(normalized)) {
+      const [runId, status] = params as [string, RfpQuestionRecord['status']];
+      const total = [...this.questions.values()].filter(
+        (q) => q.run_id === runId && q.status === status
+      ).length;
+      return { rows: [{ total }] as unknown as Result<T>['rows'] };
+    }
+
+    if (/^SELECT COUNT\(\*\) AS total FROM rfp_questions WHERE run_id = \?/i.test(normalized)) {
+      const runId = String(params[0]);
+      const total = [...this.questions.values()].filter((q) => q.run_id === runId).length;
+      return { rows: [{ total }] as unknown as Result<T>['rows'] };
     }
 
     if (/^SELECT version FROM rfp_questions WHERE id = \?/i.test(normalized)) {
@@ -295,6 +339,7 @@ class InMemoryForgeSqlExecutor implements SqlExecutor {
         confidenceScore,
         conflictFlag,
         conflictDetail,
+        blockingItemKey,
         status,
         questionId,
         expectedVersion
@@ -302,7 +347,8 @@ class InMemoryForgeSqlExecutor implements SqlExecutor {
         string,
         RfpQuestionRecord['confidence_level'],
         number,
-        boolean,
+        number | boolean,
+        string | null,
         string | null,
         RfpQuestionRecord['status'],
         string,
@@ -321,6 +367,7 @@ class InMemoryForgeSqlExecutor implements SqlExecutor {
         confidence_score: confidenceScore,
         conflict_flag: Boolean(conflictFlag),
         conflict_detail: conflictDetail,
+        blocking_item_key: blockingItemKey,
         status,
         version: existing.version + 1,
         updated_at: this.nextIso()
@@ -412,6 +459,8 @@ class InMemoryForgeSqlExecutor implements SqlExecutor {
           string | null
         ];
 
+        assertMySqlTimestampOrNull(sourceUpdatedAt, 'rfp_citations.source_updated_at');
+
         this.citations.set(id, {
           id,
           question_id: questionId,
@@ -428,6 +477,175 @@ class InMemoryForgeSqlExecutor implements SqlExecutor {
         inserted += 1;
       }
       return makeUpdateResult(inserted) as unknown as Result<T>;
+    }
+
+    if (/^DELETE FROM rfp_retrieved_evidence WHERE question_id = \?/i.test(normalized)) {
+      const questionId = String(params[0]);
+      let deleted = 0;
+      for (const [id, ev] of this.retrievedEvidence.entries()) {
+        if (ev.question_id === questionId) {
+          this.retrievedEvidence.delete(id);
+          deleted += 1;
+        }
+      }
+      return makeUpdateResult(deleted) as unknown as Result<T>;
+    }
+
+    if (/^INSERT INTO rfp_retrieved_evidence/i.test(normalized)) {
+      const stride = 10;
+      let inserted = 0;
+      for (let i = 0; i < params.length; i += stride) {
+        const [
+          id,
+          questionId,
+          runId,
+          sourceType,
+          sourceAri,
+          sourceUrl,
+          title,
+          excerpt,
+          timestampSec,
+          sourceUpdatedAt
+        ] = params.slice(i, i + stride) as [
+          string,
+          string,
+          string,
+          RfpRetrievedEvidenceRecord['source_type'],
+          string,
+          string,
+          string,
+          string | null,
+          number | null,
+          string | null
+        ];
+
+        assertMySqlTimestampOrNull(
+          sourceUpdatedAt,
+          'rfp_retrieved_evidence.source_updated_at'
+        );
+
+        this.retrievedEvidence.set(id, {
+          id,
+          question_id: questionId,
+          run_id: runId,
+          source_type: sourceType,
+          source_ari: sourceAri,
+          source_url: sourceUrl,
+          title,
+          excerpt,
+          timestamp_sec: timestampSec,
+          source_updated_at: sourceUpdatedAt,
+          retrieved_at: this.nextIso()
+        });
+        inserted += 1;
+      }
+      return makeUpdateResult(inserted) as unknown as Result<T>;
+    }
+
+    if (/^SELECT .+ FROM rfp_retrieved_evidence WHERE question_id = \? AND source_ari IN/i.test(normalized)) {
+      const questionId = String(params[0]);
+      const aris = new Set(params.slice(1).map((p) => String(p)));
+      const matches = [...this.retrievedEvidence.values()].filter(
+        (ev) => ev.question_id === questionId && aris.has(ev.source_ari)
+      );
+      return { rows: matches as unknown as Result<T>['rows'] };
+    }
+
+    if (/^SELECT r\.id AS run_id, r\.issue_key, q\.id AS question_id/i.test(normalized)) {
+      const activeStatuses = new Set(['READY', 'DRAFTING', 'APPROVED']);
+      const isEpicQuery = /q\.blocking_item_key = \?/i.test(normalized);
+      const matches: DealCommitmentRecord[] = [];
+
+      if (isEpicQuery) {
+        const [epicKey, , , limit, offset] = params as [
+          string,
+          string,
+          string,
+          number,
+          number
+        ];
+        for (const q of this.questions.values()) {
+          const run = this.runs.get(q.run_id);
+          if (!run || !activeStatuses.has(run.status)) continue;
+          const matchesBlocking = q.blocking_item_key === epicKey;
+          const matchesCitation = [...this.citations.values()].some(
+            (c) =>
+              c.question_id === q.id &&
+              (c.source_ari.includes(epicKey) || c.source_url.includes(`/browse/${epicKey}`))
+          );
+          if (matchesBlocking || matchesCitation) {
+            matches.push({
+              run_id: run.id,
+              issue_key: run.issue_key,
+              question_id: q.id,
+              row_index: q.row_index,
+              category: q.category,
+              question_text: q.question_text,
+              requested_date: q.requested_date,
+              status: q.status,
+              conflict_flag: q.conflict_flag,
+              conflict_detail: q.conflict_detail,
+              blocking_item_key: q.blocking_item_key,
+              confidence_level: q.confidence_level,
+              confidence_score: q.confidence_score
+            });
+          }
+        }
+        matches.sort(
+          (a, b) =>
+            Number(b.conflict_flag) - Number(a.conflict_flag) ||
+            a.issue_key.localeCompare(b.issue_key) ||
+            a.row_index - b.row_index
+        );
+        return { rows: matches.slice(offset, offset + limit) as unknown as Result<T>['rows'] };
+      }
+
+      const [blockingPattern, , limit, offset] = params as [string, string, number, number];
+      const projectPrefix = blockingPattern.replace(/\\([%_\\])/g, '$1').replace(/%$/, '');
+      for (const q of this.questions.values()) {
+        const run = this.runs.get(q.run_id);
+        if (!run || !activeStatuses.has(run.status)) continue;
+        const matchesBlocking = (q.blocking_item_key ?? '').startsWith(projectPrefix);
+        const matchesCitation = [...this.citations.values()].some(
+          (c) => c.question_id === q.id && c.source_url.includes(`/browse/${projectPrefix}`)
+        );
+        if (matchesBlocking || matchesCitation) {
+          matches.push({
+            run_id: run.id,
+            issue_key: run.issue_key,
+            question_id: q.id,
+            row_index: q.row_index,
+            category: q.category,
+            question_text: q.question_text,
+            requested_date: q.requested_date,
+            status: q.status,
+            conflict_flag: q.conflict_flag,
+            conflict_detail: q.conflict_detail,
+            blocking_item_key: q.blocking_item_key,
+            confidence_level: q.confidence_level,
+            confidence_score: q.confidence_score
+          });
+        }
+      }
+      matches.sort(
+        (a, b) =>
+          Number(b.conflict_flag) - Number(a.conflict_flag) ||
+          a.issue_key.localeCompare(b.issue_key) ||
+          a.row_index - b.row_index
+      );
+      return { rows: matches.slice(offset, offset + limit) as unknown as Result<T>['rows'] };
+    }
+
+    if (/^DELETE FROM rfp_retrieved_evidence WHERE run_id = \?/i.test(normalized)) {
+      const runId = String(params[0]);
+      let deleted = 0;
+      for (const [id, ev] of this.retrievedEvidence.entries()) {
+        if (ev.run_id === runId) {
+          this.retrievedEvidence.delete(id);
+          deleted += 1;
+        }
+      }
+      return makeUpdateResult(deleted) as unknown as Result<T>;
     }
 
     if (/^SELECT .+ FROM rfp_citations WHERE question_id = \?/i.test(normalized)) {
@@ -526,16 +744,18 @@ describe('Phase 1: Schema DDL & Idempotent Migrations', () => {
     resetMigrationGuardForTesting();
   });
 
-  it('defines 4 single-statement CREATE TABLE IF NOT EXISTS migrations without foreign keys', () => {
-    expect(SCHEMA_MIGRATIONS).toHaveLength(4);
+  it('defines 8 single-statement DDL migrations without foreign keys', () => {
+    expect(SCHEMA_MIGRATIONS).toHaveLength(8);
     for (const migration of SCHEMA_MIGRATIONS) {
-      expect(migration.statement).toMatch(/^CREATE TABLE IF NOT EXISTS\s+/i);
+      expect(migration.statement).toMatch(
+        /^(CREATE TABLE IF NOT EXISTS|ALTER TABLE|CREATE INDEX)\s+/i
+      );
       expect(migration.statement).not.toMatch(/FOREIGN KEY/i);
       expect(migration.statement).not.toContain(';');
     }
   });
 
-  it('applies all 4 migrations on fresh install and 0 on upgrade re-run', async () => {
+  it('applies all 8 migrations on fresh install and 0 on upgrade re-run', async () => {
     const db = new InMemoryForgeSqlExecutor();
     const runner = createSqlMigrationRunner(db);
 
@@ -544,12 +764,20 @@ describe('Phase 1: Schema DDL & Idempotent Migrations', () => {
       'v001_create_rfp_runs',
       'v002_create_rfp_questions',
       'v003_create_rfp_citations',
-      'v004_create_approval_audit_log'
+      'v004_create_approval_audit_log',
+      'v005_add_blocking_item_key_to_questions',
+      'v006_add_blocking_item_key_index',
+      'v007_add_citations_source_ari_index',
+      'v008_create_rfp_retrieved_evidence'
     ]);
     expect(db.tables.has('rfp_runs')).toBe(true);
     expect(db.tables.has('rfp_questions')).toBe(true);
     expect(db.tables.has('rfp_citations')).toBe(true);
     expect(db.tables.has('approval_audit_log')).toBe(true);
+    expect(db.tables.has('rfp_retrieved_evidence')).toBe(true);
+    expect(db.columns.get('rfp_questions')?.has('blocking_item_key')).toBe(true);
+    expect(db.indexes.has('idx_rfp_questions_blocking_item')).toBe(true);
+    expect(db.indexes.has('idx_rfp_citations_source_ari')).toBe(true);
 
     const second = await runSchemaMigrations(runner);
     expect(second.applied).toEqual([]);
@@ -630,7 +858,7 @@ describe('Phase 1: Lifecycle Trigger & Async Migration Consumer', () => {
     );
 
     expect(result.mode).toBe('inline_fallback');
-    expect(result.applied).toHaveLength(4);
+    expect(result.applied).toHaveLength(8);
     expect(db.tables.has('rfp_runs')).toBe(true);
   });
 
@@ -856,6 +1084,16 @@ describe('Phase 1: Parameterized Binding, Optimistic Locking & Cascade Delete', 
     await repo.insertQuestionsBatch('run-del-1', [
       { id: 'q-del-1', rowIndex: 1, questionText: 'SSO supported?' }
     ]);
+    await repo.replaceRetrievedEvidence('run-del-1', 'q-del-1', [
+      {
+        sourceType: 'LOOM',
+        sourceAri: 'ari:cloud:loom::video/1',
+        sourceUrl: 'https://loom.com/share/1',
+        title: 'SSO Demo',
+        timestampSec: 42,
+        sourceUpdatedAt: '2026-11-10T12:34:56.000Z'
+      }
+    ]);
     await repo.updateQuestionDraftOptimistic({
       questionId: 'q-del-1',
       expectedVersion: 1,
@@ -870,7 +1108,8 @@ describe('Phase 1: Parameterized Binding, Optimistic Locking & Cascade Delete', 
           sourceAri: 'ari:cloud:loom::video/1',
           sourceUrl: 'https://loom.com/share/1',
           title: 'SSO Demo',
-          timestampSec: 42
+          timestampSec: 42,
+          sourceUpdatedAt: '2026-11-10T12:34:56.000Z'
         }
       ]
     });
@@ -880,6 +1119,7 @@ describe('Phase 1: Parameterized Binding, Optimistic Locking & Cascade Delete', 
 
     expect(deleted).toEqual({
       runId: 'run-del-1',
+      deletedRetrievedEvidence: 1,
       deletedCitations: 1,
       deletedAuditLogs: 1,
       deletedQuestions: 1,
@@ -891,11 +1131,118 @@ describe('Phase 1: Parameterized Binding, Optimistic Locking & Cascade Delete', 
       .map((entry) => entry.query);
 
     expect(deleteStatements).toEqual([
+      'DELETE FROM rfp_retrieved_evidence WHERE run_id = ?',
       'DELETE FROM rfp_citations WHERE run_id = ?',
       'DELETE FROM approval_audit_log WHERE run_id = ?',
       'DELETE FROM rfp_questions WHERE run_id = ?',
       'DELETE FROM rfp_runs WHERE id = ?'
     ]);
+  });
+
+  it('normalizes timestamps for TiDB/MySQL and supports evidence verification, status counts, and deal commitments', async () => {
+    expect(toMySqlUtcTimestamp('2026-11-10T15:30:45.123Z')).toBe('2026-11-10 15:30:45');
+    expect(toMySqlUtcTimestamp('2026-11-10 15:30:45')).toBe('2026-11-10 15:30:45');
+    expect(toMySqlUtcTimestamp(new Date('2027-01-02T03:04:05Z'))).toBe('2027-01-02 03:04:05');
+    expect(toMySqlUtcTimestamp('1969-12-31T00:00:00Z')).toBeNull();
+    expect(toMySqlUtcTimestamp('2039-01-01T00:00:00Z')).toBeNull();
+    expect(toMySqlUtcTimestamp('not-a-date')).toBeNull();
+    expect(toMySqlUtcTimestamp(null)).toBeNull();
+
+    const db = new InMemoryForgeSqlExecutor();
+    const repo = new RfpRepository(db);
+
+    await repo.createRun({
+      id: 'run-p4-1',
+      issueKey: 'DEAL-501',
+      idempotencyKey: 'DEAL-501:att-1',
+      fileName: 'acme-rfp.csv',
+      status: 'READY',
+      createdBy: 'acct-sales'
+    });
+    await repo.createRun({
+      id: 'run-p4-failed',
+      issueKey: 'DEAL-502',
+      idempotencyKey: 'DEAL-502:att-1',
+      fileName: 'broken.csv',
+      status: 'FAILED',
+      createdBy: 'acct-sales'
+    });
+
+    await repo.insertQuestionsBatch('run-p4-1', [
+      { id: 'qp4-1', rowIndex: 1, category: 'Security', questionText: 'SAML SSO?', requestedDate: '2027-03-31' },
+      { id: 'qp4-2', rowIndex: 2, category: 'Security', questionText: 'SOC 2?' }
+    ]);
+    await repo.insertQuestionsBatch('run-p4-failed', [
+      { id: 'qp4-dead', rowIndex: 1, questionText: 'Should be excluded and deletable' }
+    ]);
+
+    expect(await repo.countQuestionsByRunAndStatus('run-p4-1')).toBe(2);
+    expect(await repo.countQuestionsByRunAndStatus('run-p4-1', 'PENDING')).toBe(2);
+
+    // Store 28 evidence rows (>25 chunking) and verify anti-hallucination lookup
+    const evidenceBatch = Array.from({ length: 28 }, (_, idx) => ({
+      sourceType: 'CONFLUENCE' as const,
+      sourceAri: `ari:cloud:confluence:c1:page/${idx + 1}`,
+      sourceUrl: `https://tochi-3000.atlassian.net/wiki/pages/${idx + 1}`,
+      title: `Doc ${idx + 1}`,
+      sourceUpdatedAt: '2026-11-15T10:20:30Z'
+    }));
+    const stored = await repo.replaceRetrievedEvidence('run-p4-1', 'qp4-1', evidenceBatch);
+    expect(stored.storedCount).toBe(28);
+
+    const verified = await repo.findRetrievedEvidenceByAris('qp4-1', [
+      'ari:cloud:confluence:c1:page/1',
+      'ari:cloud:confluence:c1:page/1',
+      'ari:cloud:confluence:c1:page/999-hallucinated'
+    ]);
+    expect(verified).toHaveLength(1);
+    expect(verified[0]?.source_ari).toBe('ari:cloud:confluence:c1:page/1');
+    expect(verified[0]?.source_updated_at).toBe('2026-11-15 10:20:30');
+    expect(await repo.findRetrievedEvidenceByAris('qp4-1', [])).toEqual([]);
+
+    const drafted = await repo.updateQuestionDraftOptimistic({
+      questionId: 'qp4-1',
+      expectedVersion: 1,
+      draftAnswer: 'SAML 2.0 lands 2027-06-29 via ENG-42.',
+      confidenceLevel: 'MEDIUM',
+      confidenceScore: 59,
+      conflictFlag: true,
+      conflictDetail: 'ENG-42 slips 90 days.',
+      blockingItemKey: 'ENG-42',
+      actorAccountId: 'rovo-agent',
+      citations: [
+        {
+          sourceType: 'JIRA',
+          sourceAri: 'ari:cloud:jira:c1:issue/10042',
+          sourceUrl: 'https://tochi-3000.atlassian.net/browse/ENG-42',
+          title: 'ENG-42: Enterprise SSO v2',
+          sourceUpdatedAt: '2026-11-15T10:20:30Z'
+        }
+      ]
+    });
+    expect(drafted.ok).toBe(true);
+    if (drafted.ok) {
+      expect(drafted.data.blocking_item_key).toBe('ENG-42');
+    }
+
+    expect(await repo.countQuestionsByRunAndStatus('run-p4-1', 'PENDING')).toBe(1);
+    expect(await repo.countQuestionsByRunAndStatus('run-p4-1', 'DRAFTED')).toBe(1);
+
+    const byEpic = await repo.findActiveDealCommitments({ epicKey: 'ENG-42' });
+    expect(byEpic.items).toHaveLength(1);
+    expect(byEpic.items[0]?.issue_key).toBe('DEAL-501');
+    expect(byEpic.items[0]?.blocking_item_key).toBe('ENG-42');
+
+    const byProject = await repo.findActiveDealCommitments({ projectKey: 'ENG' });
+    expect(byProject.items).toHaveLength(1);
+
+    await expect(repo.findActiveDealCommitments({})).rejects.toMatchObject({
+      code: 'INVALID_INPUT'
+    });
+
+    const deletedOld = await repo.deleteQuestionsByRun('run-p4-failed');
+    expect(deletedOld).toBe(1);
+    expect(await repo.countQuestionsByRunAndStatus('run-p4-failed')).toBe(0);
   });
 
   it('clamps pagination bounds and computes hasMore via limit + 1', async () => {

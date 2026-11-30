@@ -63,7 +63,9 @@ export interface ContextQueryInput {
   questionText: string;
   category?: string | null;
   projectKey?: string | null;
+  cloudId?: string | null;
   approvedSpaces?: string[];
+  confluencePageAris?: string[];
   loomVideoIds?: string[];
   maxResultsPerSource?: number;
 }
@@ -195,6 +197,28 @@ export function formatTimestampedLoomUrl(
   }
   const separator = cleanUrl.includes('?') ? '&' : '?';
   return `${cleanUrl}${separator}t=${wholeSec}`;
+}
+
+export function extractAccountIdFromUserAri(
+  raw: string | null | undefined
+): string | null {
+  if (!raw) {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return null;
+  }
+  const prefix = 'ari:cloud:identity::user/';
+  if (trimmed.startsWith(prefix)) {
+    const accountId = trimmed.slice(prefix.length).trim();
+    return accountId.length > 0 ? accountId : null;
+  }
+  if (trimmed.startsWith('ari:')) {
+    const lastSegment = trimmed.split('/').pop()?.trim();
+    return lastSegment && lastSegment.length > 0 ? lastSegment : null;
+  }
+  return trimmed;
 }
 
 export function dedupeByKey<T>(items: T[], getKey: (item: T) => string): T[] {

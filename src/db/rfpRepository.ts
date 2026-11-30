@@ -5,7 +5,9 @@ import {
   ApprovalAuditLogRecord,
   CascadeDeleteResult,
   CreateAuditLogInput,
+  CreateRetrievedEvidenceInput,
   CreateRfpRunInput,
+  DealCommitmentRecord,
   DEFAULT_PAGE_LIMIT,
   EscalateQuestionInput,
   InsertRfpQuestionInput,
@@ -18,6 +20,7 @@ import {
   RfpCitationRecord,
   RfpQuestionRecord,
   RfpQuestionStatus,
+  RfpRetrievedEvidenceRecord,
   RfpRunRecord,
   SqlExecutor,
   UpdateQuestionApprovalInput,
@@ -25,6 +28,49 @@ import {
   UpdateRfpRunStatusInput,
   UpdateQueryResponse
 } from './types';
+
+const MYSQL_MIN_TIMESTAMP_MS = 1000; // 1970-01-01T00:00:01Z
+const MYSQL_MAX_TIMESTAMP_MS = 2147483647000; // 2038-01-19T03:14:07Z
+
+/**
+ * Normalizes ISO-8601 strings or Date instances into TiDB/MySQL UTC
+ * `YYYY-MM-DD HH:MM:SS` strings within the `TIMESTAMP` epoch bounds.
+ */
+export function toMySqlUtcTimestamp(
+  value: string | Date | null | undefined
+): string | null {
+  if (value === null || value === undefined) {
+    return null;
+  }
+
+  let ms: number;
+  if (value instanceof Date) {
+    ms = value.getTime();
+  } else {
+    const trimmed = value.trim();
+    if (!trimmed) {
+      return null;
+    }
+    const mysqlSpaceRe = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/;
+    ms = mysqlSpaceRe.test(trimmed)
+      ? Date.parse(`${trimmed.replace(' ', 'T')}Z`)
+      : Date.parse(trimmed);
+  }
+
+  if (
+    !Number.isFinite(ms) ||
+    ms < MYSQL_MIN_TIMESTAMP_MS ||
+    ms > MYSQL_MAX_TIMESTAMP_MS
+  ) {
+    return null;
+  }
+
+  return new Date(ms).toISOString().slice(0, 19).replace('T', ' ');
+}
+
+function escapeLikePattern(term: string): string {
+  return term.replace(/[\\%_]/g, '\\$&');
+}
 
 function assertNonEmptyString(value: string, fieldName: string): string {
   const trimmed = value.trim();
@@ -139,11 +185,54 @@ function mapQuestionRow(row: RfpQuestionRecord): RfpQuestionRecord {
         : Number(row.confidence_score),
     conflict_flag: toBoolean(row.conflict_flag),
     conflict_detail: row.conflict_detail ?? null,
+    blocking_item_key: row.blocking_item_key ?? null,
     status: row.status,
     escalation_issue_key: row.escalation_issue_key ?? null,
     escalation_sme_id: row.escalation_sme_id ?? null,
     version: Number(row.version),
     updated_at: toIsoString(row.updated_at)
+  };
+}
+
+function mapRetrievedEvidenceRow(
+  row: RfpRetrievedEvidenceRecord
+): RfpRetrievedEvidenceRecord {
+  return {
+    id: row.id,
+    question_id: row.question_id,
+    run_id: row.run_id,
+    source_type: row.source_type,
+    source_ari: row.source_ari,
+    source_url: row.source_url,
+    title: row.title,
+    excerpt: row.excerpt ?? null,
+    timestamp_sec:
+      row.timestamp_sec === null || row.timestamp_sec === undefined
+        ? null
+        : Number(row.timestamp_sec),
+    source_updated_at: toNullableIsoString(row.source_updated_at),
+    retrieved_at: toIsoString(row.retrieved_at)
+  };
+}
+
+function mapDealCommitmentRow(row: DealCommitmentRecord): DealCommitmentRecord {
+  return {
+    run_id: row.run_id,
+    issue_key: row.issue_key,
+    question_id: row.question_id,
+    row_index: Number(row.row_index),
+    category: row.category ?? null,
+    question_text: row.question_text,
+    requested_date: toNullableIsoString(row.requested_date),
+    status: row.status,
+    conflict_flag: toBoolean(row.conflict_flag),
+    conflict_detail: row.conflict_detail ?? null,
+    blocking_item_key: row.blocking_item_key ?? null,
+    confidence_level: row.confidence_level ?? null,
+    confidence_score:
+      row.confidence_score === null || row.confidence_score === undefined
+        ? null
+        : Number(row.confidence_score)
   };
 }
 
@@ -485,8 +574,8 @@ export class RfpRepository {
         .prepare<RfpQuestionRecord>(
           `SELECT id, run_id, row_index, category, question_text, requested_date,
                   draft_answer, confidence_level, confidence_score, conflict_flag,
-                  conflict_detail, status, escalation_issue_key, escalation_sme_id,
-                  version, updated_at
+                  conflict_detail, blocking_item_key, status, escalation_issue_key,
+                  escalation_sme_id, version, updated_at
            FROM rfp_questions
            WHERE id = ?
            LIMIT 1`
@@ -517,8 +606,8 @@ export class RfpRepository {
             .prepare<RfpQuestionRecord>(
               `SELECT id, run_id, row_index, category, question_text, requested_date,
                       draft_answer, confidence_level, confidence_score, conflict_flag,
-                      conflict_detail, status, escalation_issue_key, escalation_sme_id,
-                      version, updated_at
+                      conflict_detail, blocking_item_key, status, escalation_issue_key,
+                      escalation_sme_id, version, updated_at
                FROM rfp_questions
                WHERE run_id = ? AND status = ?
                ORDER BY row_index ASC
@@ -530,8 +619,8 @@ export class RfpRepository {
             .prepare<RfpQuestionRecord>(
               `SELECT id, run_id, row_index, category, question_text, requested_date,
                       draft_answer, confidence_level, confidence_score, conflict_flag,
-                      conflict_detail, status, escalation_issue_key, escalation_sme_id,
-                      version, updated_at
+                      conflict_detail, blocking_item_key, status, escalation_issue_key,
+                      escalation_sme_id, version, updated_at
                FROM rfp_questions
                WHERE run_id = ?
                ORDER BY row_index ASC
@@ -623,6 +712,7 @@ export class RfpRepository {
                confidence_score = ?,
                conflict_flag = ?,
                conflict_detail = ?,
+               blocking_item_key = ?,
                status = ?,
                version = version + 1
            WHERE id = ? AND version = ?`
@@ -631,8 +721,9 @@ export class RfpRepository {
           input.draftAnswer,
           input.confidenceLevel,
           input.confidenceScore,
-          input.conflictFlag,
+          input.conflictFlag ? 1 : 0,
           input.conflictDetail ?? null,
+          input.blockingItemKey ?? null,
           nextStatus,
           questionId,
           input.expectedVersion
@@ -671,7 +762,7 @@ export class RfpRepository {
                 citation.title,
                 citation.excerpt ?? null,
                 citation.timestampSec ?? null,
-                citation.sourceUpdatedAt ?? null
+                toMySqlUtcTimestamp(citation.sourceUpdatedAt)
               );
             }
 
@@ -1013,6 +1104,268 @@ export class RfpRepository {
     }
   }
 
+  async countQuestionsByRunAndStatus(
+    runId: string,
+    status?: RfpQuestionStatus
+  ): Promise<number> {
+    const startedAt = Date.now();
+    const normalizedRunId = assertNonEmptyString(runId, 'runId');
+
+    try {
+      const result = status
+        ? await this.db
+            .prepare<{ total: number | string }>(
+              'SELECT COUNT(*) AS total FROM rfp_questions WHERE run_id = ? AND status = ?'
+            )
+            .bindParams(normalizedRunId, status)
+            .execute()
+        : await this.db
+            .prepare<{ total: number | string }>(
+              'SELECT COUNT(*) AS total FROM rfp_questions WHERE run_id = ?'
+            )
+            .bindParams(normalizedRunId)
+            .execute();
+
+      return Number(result.rows[0]?.total ?? 0);
+    } catch (error) {
+      return this.rethrowDbError('rfp_questions_count_failed', error, startedAt, {
+        runId: normalizedRunId,
+        status: status ?? null
+      });
+    }
+  }
+
+  /**
+   * Persists the authoritative retrieved evidence snapshot for a question so
+   * `save_rfp_draft` can verify cited ARIs and copy canonical URLs/timestamps
+   * across stateless Rovo invocations.
+   */
+  async replaceRetrievedEvidence(
+    runId: string,
+    questionId: string,
+    evidence: ReadonlyArray<CreateRetrievedEvidenceInput>
+  ): Promise<{ storedCount: number }> {
+    const startedAt = Date.now();
+    const normalizedRunId = assertNonEmptyString(runId, 'runId');
+    const normalizedQuestionId = assertNonEmptyString(questionId, 'questionId');
+
+    try {
+      await this.db
+        .prepare<UpdateQueryResponse>(
+          'DELETE FROM rfp_retrieved_evidence WHERE question_id = ?'
+        )
+        .bindParams(normalizedQuestionId)
+        .execute();
+
+      if (evidence.length === 0) {
+        return { storedCount: 0 };
+      }
+
+      let storedCount = 0;
+      for (let i = 0; i < evidence.length; i += MAX_BATCH_INSERT_ROWS) {
+        const chunk = evidence.slice(i, i + MAX_BATCH_INSERT_ROWS);
+        const placeholders = chunk
+          .map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+          .join(', ');
+        const params: unknown[] = [];
+
+        for (const item of chunk) {
+          params.push(
+            item.id ? assertNonEmptyString(item.id, 'evidence.id') : randomUUID(),
+            normalizedQuestionId,
+            normalizedRunId,
+            item.sourceType,
+            assertNonEmptyString(item.sourceAri, 'evidence.sourceAri'),
+            assertNonEmptyString(item.sourceUrl, 'evidence.sourceUrl'),
+            assertNonEmptyString(item.title, 'evidence.title'),
+            item.excerpt ?? null,
+            item.timestampSec ?? null,
+            toMySqlUtcTimestamp(item.sourceUpdatedAt)
+          );
+        }
+
+        const insertRes = await this.db
+          .prepare<UpdateQueryResponse>(
+            `INSERT INTO rfp_retrieved_evidence (
+              id, question_id, run_id, source_type, source_ari,
+              source_url, title, excerpt, timestamp_sec, source_updated_at
+            ) VALUES ${placeholders}`
+          )
+          .bindParams(...params)
+          .execute();
+
+        storedCount += getAffectedRows(insertRes.rows);
+      }
+
+      logger.info('rfp_retrieved_evidence_replaced', {
+        runId: normalizedRunId,
+        questionId: normalizedQuestionId,
+        storedCount,
+        durationMs: Date.now() - startedAt
+      });
+
+      return { storedCount };
+    } catch (error) {
+      return this.rethrowDbError('rfp_retrieved_evidence_replace_failed', error, startedAt, {
+        runId: normalizedRunId,
+        questionId: normalizedQuestionId
+      });
+    }
+  }
+
+  async findRetrievedEvidenceByAris(
+    questionId: string,
+    aris: ReadonlyArray<string>
+  ): Promise<RfpRetrievedEvidenceRecord[]> {
+    const startedAt = Date.now();
+    const normalizedQuestionId = assertNonEmptyString(questionId, 'questionId');
+
+    const uniqueAris: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of aris) {
+      const trimmed = raw.trim();
+      if (trimmed && !seen.has(trimmed)) {
+        seen.add(trimmed);
+        uniqueAris.push(trimmed);
+        if (uniqueAris.length >= 50) {
+          break;
+        }
+      }
+    }
+
+    if (uniqueAris.length === 0) {
+      return [];
+    }
+
+    try {
+      const placeholders = uniqueAris.map(() => '?').join(', ');
+      const result = await this.db
+        .prepare<RfpRetrievedEvidenceRecord>(
+          `SELECT id, question_id, run_id, source_type, source_ari, source_url,
+                  title, excerpt, timestamp_sec, source_updated_at, retrieved_at
+           FROM rfp_retrieved_evidence
+           WHERE question_id = ? AND source_ari IN (${placeholders})`
+        )
+        .bindParams(normalizedQuestionId, ...uniqueAris)
+        .execute();
+
+      return result.rows.map(mapRetrievedEvidenceRow);
+    } catch (error) {
+      return this.rethrowDbError('rfp_retrieved_evidence_lookup_failed', error, startedAt, {
+        questionId: normalizedQuestionId
+      });
+    }
+  }
+
+  async findActiveDealCommitments(
+    filter: { projectKey?: string; epicKey?: string } & PaginationInput
+  ): Promise<PaginatedResult<DealCommitmentRecord>> {
+    const startedAt = Date.now();
+    const epicKey = filter.epicKey?.trim() || null;
+    const projectKey = filter.projectKey?.trim() || null;
+
+    if (!epicKey && !projectKey) {
+      throw new RepositoryError(
+        'INVALID_INPUT',
+        'Either projectKey or epicKey must be provided to query deal commitments.'
+      );
+    }
+
+    const { limit, offset } = normalizePagination(filter);
+
+    try {
+      let result;
+      if (epicKey) {
+        const escapedEpic = escapeLikePattern(epicKey);
+        const ariPattern = `%${escapedEpic}%`;
+        const urlPattern = `%/browse/${escapedEpic}%`;
+        result = await this.db
+          .prepare<DealCommitmentRecord>(
+            `SELECT r.id AS run_id, r.issue_key, q.id AS question_id, q.row_index,
+                    q.category, q.question_text, q.requested_date, q.status,
+                    q.conflict_flag, q.conflict_detail, q.blocking_item_key,
+                    q.confidence_level, q.confidence_score
+             FROM rfp_questions q
+             INNER JOIN rfp_runs r ON q.run_id = r.id
+             WHERE r.status IN ('READY','DRAFTING','APPROVED')
+               AND (
+                 q.blocking_item_key = ?
+                 OR EXISTS (
+                   SELECT 1 FROM rfp_citations c
+                   WHERE c.question_id = q.id
+                     AND (c.source_ari LIKE ? OR c.source_url LIKE ?)
+                 )
+               )
+             ORDER BY q.conflict_flag DESC, r.issue_key ASC, q.row_index ASC
+             LIMIT ? OFFSET ?`
+          )
+          .bindParams(epicKey, ariPattern, urlPattern, limit + 1, offset)
+          .execute();
+      } else {
+        const escapedProject = escapeLikePattern(projectKey!);
+        const blockingPattern = `${escapedProject}-%`;
+        const urlPattern = `%/browse/${escapedProject}-%`;
+        result = await this.db
+          .prepare<DealCommitmentRecord>(
+            `SELECT r.id AS run_id, r.issue_key, q.id AS question_id, q.row_index,
+                    q.category, q.question_text, q.requested_date, q.status,
+                    q.conflict_flag, q.conflict_detail, q.blocking_item_key,
+                    q.confidence_level, q.confidence_score
+             FROM rfp_questions q
+             INNER JOIN rfp_runs r ON q.run_id = r.id
+             WHERE r.status IN ('READY','DRAFTING','APPROVED')
+               AND (
+                 q.blocking_item_key LIKE ?
+                 OR EXISTS (
+                   SELECT 1 FROM rfp_citations c
+                   WHERE c.question_id = q.id
+                     AND c.source_url LIKE ?
+                 )
+               )
+             ORDER BY q.conflict_flag DESC, r.issue_key ASC, q.row_index ASC
+             LIMIT ? OFFSET ?`
+          )
+          .bindParams(blockingPattern, urlPattern, limit + 1, offset)
+          .execute();
+      }
+
+      return paginateSlice(result.rows.map(mapDealCommitmentRow), limit, offset);
+    } catch (error) {
+      return this.rethrowDbError('deal_commitments_query_failed', error, startedAt, {
+        projectKey,
+        epicKey
+      });
+    }
+  }
+
+  async deleteQuestionsByRun(runId: string): Promise<number> {
+    const startedAt = Date.now();
+    const normalizedRunId = assertNonEmptyString(runId, 'runId');
+
+    try {
+      await this.db
+        .prepare<UpdateQueryResponse>('DELETE FROM rfp_retrieved_evidence WHERE run_id = ?')
+        .bindParams(normalizedRunId)
+        .execute();
+
+      await this.db
+        .prepare<UpdateQueryResponse>('DELETE FROM rfp_citations WHERE run_id = ?')
+        .bindParams(normalizedRunId)
+        .execute();
+
+      const questionsRes = await this.db
+        .prepare<UpdateQueryResponse>('DELETE FROM rfp_questions WHERE run_id = ?')
+        .bindParams(normalizedRunId)
+        .execute();
+
+      return getAffectedRows(questionsRes.rows);
+    } catch (error) {
+      return this.rethrowDbError('rfp_questions_delete_by_run_failed', error, startedAt, {
+        runId: normalizedRunId
+      });
+    }
+  }
+
   /**
    * Application-layer cascade deletion in strict child-to-parent order
    * because Forge SQL (TiDB/MySQL) does not support native foreign keys.
@@ -1022,6 +1375,11 @@ export class RfpRepository {
     const normalizedRunId = assertNonEmptyString(runId, 'runId');
 
     try {
+      const evidenceRes = await this.db
+        .prepare<UpdateQueryResponse>('DELETE FROM rfp_retrieved_evidence WHERE run_id = ?')
+        .bindParams(normalizedRunId)
+        .execute();
+
       const citationsRes = await this.db
         .prepare<UpdateQueryResponse>('DELETE FROM rfp_citations WHERE run_id = ?')
         .bindParams(normalizedRunId)
@@ -1044,6 +1402,7 @@ export class RfpRepository {
 
       const result: CascadeDeleteResult = {
         runId: normalizedRunId,
+        deletedRetrievedEvidence: getAffectedRows(evidenceRes.rows),
         deletedCitations: getAffectedRows(citationsRes.rows),
         deletedAuditLogs: getAffectedRows(auditRes.rows),
         deletedQuestions: getAffectedRows(questionsRes.rows),

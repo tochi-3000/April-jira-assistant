@@ -69,7 +69,8 @@ export interface RfpIngestionDependencies {
   repo?: Pick<
     RfpRepository,
     'createRun' | 'getRunByIdempotencyKey' | 'updateRunStatus'
-  >;
+  > &
+    Partial<Pick<RfpRepository, 'deleteQuestionsByRun'>>;
   queue?: RfpParseQueueLike;
   requestJiraAsUser?: JiraUserRequestFn;
   ensureSchemaReady?: () => Promise<unknown>;
@@ -213,7 +214,8 @@ async function createRunAndEnqueue(params: {
   repo: Pick<
     RfpRepository,
     'createRun' | 'getRunByIdempotencyKey' | 'updateRunStatus'
-  >;
+  > &
+    Partial<Pick<RfpRepository, 'deleteQuestionsByRun'>>;
   queue: RfpParseQueueLike;
 }): Promise<EnqueueRfpResult> {
   const {
@@ -240,6 +242,7 @@ async function createRunAndEnqueue(params: {
       return { run, deduplicated: true, jobId: null };
     }
 
+    await repo.deleteQuestionsByRun?.(run.id);
     run = await repo.updateRunStatus(run.id, {
       status: 'PARSING',
       errorMessage: null

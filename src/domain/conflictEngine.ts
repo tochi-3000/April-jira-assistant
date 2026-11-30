@@ -104,10 +104,6 @@ export function computeEffectiveDeliveryDate(
     normalizeDateInput(item.goalTargetDate)
   ].filter((value): value is string => value !== null && parseIsoToUtcMs(value) !== null);
 
-  if (candidates.length === 0) {
-    return null;
-  }
-
   candidates.sort();
   return candidates[candidates.length - 1] ?? null;
 }

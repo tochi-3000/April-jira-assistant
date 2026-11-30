@@ -61,6 +61,7 @@ export interface RfpQuestionRecord {
   confidence_score: number | null;
   conflict_flag: boolean;
   conflict_detail: string | null;
+  blocking_item_key: string | null;
   status: RfpQuestionStatus;
   escalation_issue_key: string | null;
   escalation_sme_id: string | null;
@@ -80,6 +81,36 @@ export interface RfpCitationRecord {
   timestamp_sec: number | null;
   source_updated_at: string | null;
   created_at: string;
+}
+
+export interface RfpRetrievedEvidenceRecord {
+  id: string;
+  question_id: string;
+  run_id: string;
+  source_type: CitationSourceType;
+  source_ari: string;
+  source_url: string;
+  title: string;
+  excerpt: string | null;
+  timestamp_sec: number | null;
+  source_updated_at: string | null;
+  retrieved_at: string;
+}
+
+export interface DealCommitmentRecord {
+  run_id: string;
+  issue_key: string;
+  question_id: string;
+  row_index: number;
+  category: string | null;
+  question_text: string;
+  requested_date: string | null;
+  status: RfpQuestionStatus;
+  conflict_flag: boolean;
+  conflict_detail: string | null;
+  blocking_item_key: string | null;
+  confidence_level: ConfidenceLevel | null;
+  confidence_score: number | null;
 }
 
 export interface ApprovalAuditLogRecord {
@@ -133,6 +164,8 @@ export interface CreateCitationInput {
   sourceUpdatedAt?: string | null;
 }
 
+export type CreateRetrievedEvidenceInput = CreateCitationInput;
+
 export interface UpdateQuestionDraftInput {
   questionId: string;
   expectedVersion: number;
@@ -141,6 +174,7 @@ export interface UpdateQuestionDraftInput {
   confidenceScore: number;
   conflictFlag: boolean;
   conflictDetail?: string | null;
+  blockingItemKey?: string | null;
   status?: Extract<RfpQuestionStatus, 'DRAFTED' | 'ESCALATED'>;
   actorAccountId: string;
   auditAction?: string;
@@ -212,6 +246,7 @@ export type OptimisticUpdateResult<T> =
 
 export interface CascadeDeleteResult {
   runId: string;
+  deletedRetrievedEvidence: number;
   deletedCitations: number;
   deletedAuditLogs: number;
   deletedQuestions: number;

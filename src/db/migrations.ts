@@ -110,6 +110,38 @@ export const SCHEMA_MIGRATIONS: ReadonlyArray<SchemaMigrationDefinition> = [
         INDEX idx_approval_audit_question_created (question_id, created_at)
       )
     `.trim()
+  },
+  {
+    name: 'v005_add_blocking_item_key_to_questions',
+    statement: 'ALTER TABLE rfp_questions ADD COLUMN blocking_item_key VARCHAR(32) NULL'
+  },
+  {
+    name: 'v006_add_blocking_item_key_index',
+    statement: 'CREATE INDEX idx_rfp_questions_blocking_item ON rfp_questions (blocking_item_key)'
+  },
+  {
+    name: 'v007_add_citations_source_ari_index',
+    statement: 'CREATE INDEX idx_rfp_citations_source_ari ON rfp_citations (source_ari)'
+  },
+  {
+    name: 'v008_create_rfp_retrieved_evidence',
+    statement: `
+      CREATE TABLE IF NOT EXISTS rfp_retrieved_evidence (
+        id VARCHAR(36) PRIMARY KEY,
+        question_id VARCHAR(36) NOT NULL,
+        run_id VARCHAR(36) NOT NULL,
+        source_type ENUM('CONFLUENCE','LOOM','JIRA','GOAL') NOT NULL,
+        source_ari VARCHAR(255) NOT NULL,
+        source_url VARCHAR(512) NOT NULL,
+        title VARCHAR(255) NOT NULL,
+        excerpt TEXT NULL,
+        timestamp_sec INT NULL,
+        source_updated_at TIMESTAMP NULL,
+        retrieved_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_retrieved_evidence_question_ari (question_id, source_ari),
+        INDEX idx_retrieved_evidence_run (run_id)
+      )
+    `.trim()
   }
 ];
 

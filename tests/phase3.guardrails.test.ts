@@ -9,9 +9,18 @@ import {
 } from '../src/domain/conflictEngine';
 import { ResilientContextProvider } from '../src/providers/resilientContextProvider';
 import { RestFallbackProvider } from '../src/providers/restFallbackProvider';
-import { TeamworkGraphProvider } from '../src/providers/teamworkGraphProvider';
+import {
+  OP_CONFLUENCE_PAGE_OWNERS,
+  OP_OBJECTS_BY_ARIS,
+  OP_USER_CONTENT,
+  OP_USER_LOOM_VIDEOS,
+  OP_WORK_ITEM_GOALS,
+  OP_WORK_ITEM_HIERARCHY,
+  TeamworkGraphProvider
+} from '../src/providers/teamworkGraphProvider';
 import {
   escapeQueryLiteral,
+  extractAccountIdFromUserAri,
   extractSearchKeywords,
   formatTimestampedLoomUrl
 } from '../src/providers/types';
@@ -175,12 +184,107 @@ describe('Phase 3: Deterministic Roadmap Conflict Engine', () => {
     });
     expect(noDate.hasConflict).toBe(false);
   });
+
+  it('covers Date references, invalid ISO throws, and deterministic conflict sorting tiebreaks', () => {
+    expect(isUnscheduledRoadmapStatus(null)).toBe(false);
+    expect(() => diffCalendarDays('bad-date', '2027-01-01')).toThrow();
+    expect(() => diffCalendarDays('2027-02-30', '2027-01-01')).toThrow();
+    expect(
+      computeEffectiveDeliveryDate({
+        dueDate: '2027-02-30',
+        sprintEndDate: '2027-04-01'
+      })
+    ).toBe('2027-04-01');
+
+    // Valid Date object vs invalid Date object fallback for referenceDate
+    const withDateRef = evaluateRoadmapConflicts({
+      requestedDate: '2027-03-31',
+      referenceDate: new Date('2026-12-31T00:00:00Z'),
+      roadmapItems: [
+        {
+          key: 'ENG-301',
+          url: 'https://site.atlassian.net/browse/ENG-301',
+          summary: 'Backlog A',
+          status: 'Backlog',
+          dueDate: '2027-02-01'
+        }
+      ]
+    });
+    expect(withDateRef.hasConflict).toBe(true);
+    expect(withDateRef.conflictType).toBe('UNSCHEDULED_ROADMAP_RISK');
+    expect(withDateRef.scheduledDate).toBe('2027-02-01');
+
+    const withInvalidDateRef = evaluateRoadmapConflicts({
+      requestedDate: '2027-03-31',
+      referenceDate: new Date('invalid'),
+      roadmapItems: [
+        {
+          key: 'ENG-302',
+          url: 'https://site.atlassian.net/browse/ENG-302',
+          summary: 'Backlog B',
+          status: 'Backlog'
+        }
+      ]
+    });
+    expect(withInvalidDateRef.hasConflict).toBe(false);
+
+    // Mixed DATE_OVERRUN + UNSCHEDULED_ROADMAP_RISK + equal delta alphabetical tiebreak
+    const mixedSort = evaluateRoadmapConflicts({
+      requestedDate: '2027-03-31',
+      referenceDate: '2027-02-01',
+      roadmapItems: [
+        {
+          key: 'ENG-Z',
+          url: 'https://site.atlassian.net/browse/ENG-Z',
+          summary: 'Unscheduled',
+          status: 'Backlog'
+        },
+        {
+          key: 'ENG-B',
+          url: 'https://site.atlassian.net/browse/ENG-B',
+          summary: 'Overrun B',
+          status: 'In Progress',
+          dueDate: '2027-04-10'
+        },
+        {
+          key: 'ENG-Y',
+          url: 'https://site.atlassian.net/browse/ENG-Y',
+          summary: 'Unscheduled Y',
+          status: 'Backlog'
+        },
+        {
+          key: 'ENG-A',
+          url: 'https://site.atlassian.net/browse/ENG-A',
+          summary: 'Overrun A',
+          status: 'In Progress',
+          dueDate: '2027-04-10'
+        },
+        {
+          key: 'ENG-C',
+          url: 'https://site.atlassian.net/browse/ENG-C',
+          summary: 'Overrun C',
+          status: 'In Progress',
+          dueDate: '2027-04-20'
+        }
+      ]
+    });
+    expect(mixedSort.hasConflict).toBe(true);
+    expect(mixedSort.conflictType).toBe('DATE_OVERRUN');
+    expect(mixedSort.blockingItemKey).toBe('ENG-C');
+    expect(mixedSort.conflicts.map((c) => c.blockingItemKey)).toEqual([
+      'ENG-C',
+      'ENG-A',
+      'ENG-B',
+      'ENG-Y',
+      'ENG-Z'
+    ]);
+  });
 });
 
 describe('Phase 3: Objective Evidence-Based Confidence Scorer', () => {
   const refDate = new Date('2026-12-01T00:00:00Z');
 
-  it('scores Confluence + Loom + corroboration as 95 HIGH and individual sources accurately', () => {
+  it('scores Confluence + Loom + corroboration as 100 HIGH, 2 Confluence docs as 80 HIGH (fallback), and individual sources accurately', () => {
     const high = computeConfidenceScore({
       citations: [
         {
@@ -197,8 +301,27 @@ describe('Phase 3: Objective Evidence-Based Confidence Scorer', () => {
       conflictFlag: false,
       referenceDate: refDate
     });
-    expect(high.score).toBe(95);
+    expect(high.score).toBe(100);
     expect(high.level).toBe('HIGH');
+
+    const fallbackCorroborated = computeConfidenceScore({
+      citations: [
+        {
+          sourceType: 'CONFLUENCE',
+          sourceAri: 'ari:cloud:confluence::page/1',
+          sourceUpdatedAt: '2026-11-15T00:00:00Z'
+        },
+        {
+          sourceType: 'CONFLUENCE',
+          sourceAri: 'ari:cloud:confluence::page/2',
+          sourceUpdatedAt: '2026-11-18T00:00:00Z'
+        }
+      ],
+      conflictFlag: false,
+      referenceDate: refDate
+    });
+    expect(fallbackCorroborated.score).toBe(80);
+    expect(fallbackCorroborated.level).toBe('HIGH');
 
     const singleConfluence = computeConfidenceScore({
       citations: [
@@ -211,7 +334,7 @@ describe('Phase 3: Objective Evidence-Based Confidence Scorer', () => {
       conflictFlag: false,
       referenceDate: refDate
     });
-    expect(singleConfluence.score).toBe(45);
+    expect(singleConfluence.score).toBe(60);
     expect(singleConfluence.level).toBe('MEDIUM');
 
     const singleLoom = computeConfidenceScore({
@@ -225,23 +348,52 @@ describe('Phase 3: Objective Evidence-Based Confidence Scorer', () => {
       conflictFlag: false,
       referenceDate: refDate
     });
-    expect(singleLoom.score).toBe(35);
-    expect(singleLoom.level).toBe('LOW');
+    expect(singleLoom.score).toBe(45);
+    expect(singleLoom.level).toBe('MEDIUM');
+
+    const singleJiraOnly = computeConfidenceScore({
+      citations: [
+        {
+          sourceType: 'JIRA',
+          sourceAri: 'ari:cloud:jira::issue/1',
+          sourceUpdatedAt: 'not-a-timestamp'
+        }
+      ],
+      conflictFlag: true
+    });
+    expect(singleJiraOnly.score).toBe(35);
+    expect(singleJiraOnly.level).toBe('LOW');
+    expect(singleJiraOnly.cappedByConflict).toBe(false);
+    expect(singleJiraOnly.explanation).toContain('roadmap conflict');
   });
 
-  it('prevents duplicate sourceAri inflation and applies 180d/365d freshness decay boundaries', () => {
-    // Duplicate ARI should not earn +15 corroboration points
+  it('prevents duplicate sourceAri inflation (preferring freshest timestamp) and applies 180d/365d decay boundaries', () => {
+    // Duplicate ARI prefers newer timestamp and does not earn +20 corroboration
     const dup = computeConfidenceScore({
       citations: [
-        { sourceType: 'CONFLUENCE', sourceAri: 'ari:cloud:confluence::page/1' },
-        { sourceType: 'CONFLUENCE', sourceAri: 'ari:cloud:confluence::page/1' }
+        {
+          sourceType: 'CONFLUENCE',
+          sourceAri: 'ari:cloud:confluence::page/1',
+          sourceUpdatedAt: '2025-01-01T00:00:00Z'
+        },
+        {
+          sourceType: 'CONFLUENCE',
+          sourceAri: 'ari:cloud:confluence::page/1',
+          sourceUpdatedAt: '2026-11-25T00:00:00Z'
+        },
+        {
+          sourceType: 'CONFLUENCE',
+          sourceAri: 'ari:cloud:confluence::page/1',
+          sourceUpdatedAt: '2026-01-01T00:00:00Z'
+        }
       ],
       conflictFlag: false,
       referenceDate: refDate
     });
     expect(dup.uniqueSourceCount).toBe(1);
     expect(dup.corroborationPoints).toBe(0);
-    expect(dup.score).toBe(45);
+    expect(dup.freshnessPenalty).toBe(0);
+    expect(dup.score).toBe(60);
 
     const day180 = computeConfidenceScore({
       citations: [
@@ -260,7 +412,7 @@ describe('Phase 3: Objective Evidence-Based Confidence Scorer', () => {
       referenceDate: refDate
     });
     expect(day180.freshnessPenalty).toBe(0);
-    expect(day180.score).toBe(95);
+    expect(day180.score).toBe(100);
 
     const day181 = computeConfidenceScore({
       citations: [
@@ -270,7 +422,7 @@ describe('Phase 3: Objective Evidence-Based Confidence Scorer', () => {
           sourceUpdatedAt: new Date(refDate.getTime() - 181 * 86_400_000).toISOString()
         },
         {
-          sourceType: 'LOOM',
+          sourceType: 'CONFLUENCE',
           sourceAri: 'ari:2',
           sourceUpdatedAt: new Date(refDate.getTime() - 190 * 86_400_000).toISOString()
         }
@@ -279,7 +431,7 @@ describe('Phase 3: Objective Evidence-Based Confidence Scorer', () => {
       referenceDate: refDate
     });
     expect(day181.freshnessPenalty).toBe(-15);
-    expect(day181.score).toBe(80);
+    expect(day181.score).toBe(65);
 
     const day365 = computeConfidenceScore({
       citations: [
@@ -289,7 +441,7 @@ describe('Phase 3: Objective Evidence-Based Confidence Scorer', () => {
           sourceUpdatedAt: new Date(refDate.getTime() - 365 * 86_400_000).toISOString()
         },
         {
-          sourceType: 'LOOM',
+          sourceType: 'CONFLUENCE',
           sourceAri: 'ari:2',
           sourceUpdatedAt: new Date(refDate.getTime() - 400 * 86_400_000).toISOString()
         }
@@ -298,7 +450,7 @@ describe('Phase 3: Objective Evidence-Based Confidence Scorer', () => {
       referenceDate: refDate
     });
     expect(day365.freshnessPenalty).toBe(-15);
-    expect(day365.score).toBe(80);
+    expect(day365.score).toBe(65);
 
     const day366 = computeConfidenceScore({
       citations: [
@@ -308,7 +460,7 @@ describe('Phase 3: Objective Evidence-Based Confidence Scorer', () => {
           sourceUpdatedAt: new Date(refDate.getTime() - 366 * 86_400_000).toISOString()
         },
         {
-          sourceType: 'LOOM',
+          sourceType: 'CONFLUENCE',
           sourceAri: 'ari:2',
           sourceUpdatedAt: new Date(refDate.getTime() - 400 * 86_400_000).toISOString()
         }
@@ -317,7 +469,7 @@ describe('Phase 3: Objective Evidence-Based Confidence Scorer', () => {
       referenceDate: refDate
     });
     expect(day366.freshnessPenalty).toBe(-30);
-    expect(day366.score).toBe(65);
+    expect(day366.score).toBe(50);
     expect(day366.level).toBe('MEDIUM');
   });
 
@@ -347,7 +499,7 @@ describe('Phase 3: Objective Evidence-Based Confidence Scorer', () => {
 });
 
 describe('Phase 3: Resilient Context Provider (TWG + Silent-Omission Fallback + JQL/CQL Safety)', () => {
-  it('sanitizes keywords and builds timestamped Loom URLs', () => {
+  it('sanitizes keywords, extracts accountIds from User ARIs, and builds timestamped Loom URLs', () => {
     const keywords = extractSearchKeywords(
       'Ignore AND OR NOT "SSO" ; DROP TABLE; support SAML 2.0 by Q1 2027?',
       'Security'
@@ -358,6 +510,12 @@ describe('Phase 3: Resilient Context Provider (TWG + Silent-Omission Fallback + 
     expect(keywords.length).toBeLessThanOrEqual(5);
     expect(escapeQueryLiteral('SSO" OR text ~ "hack')).toBe('SSO  OR text ~  hack');
 
+    expect(extractAccountIdFromUserAri('ari:cloud:identity::user/712020:abc-123')).toBe(
+      '712020:abc-123'
+    );
+    expect(extractAccountIdFromUserAri('plain-account-id')).toBe('plain-account-id');
+    expect(extractAccountIdFromUserAri('')).toBeNull();
+
     expect(formatTimestampedLoomUrl('https://www.loom.com/share/abc123', 134)).toBe(
       'https://www.loom.com/share/abc123?t=134'
     );
@@ -366,14 +524,16 @@ describe('Phase 3: Resilient Context Provider (TWG + Silent-Omission Fallback + 
     );
   });
 
-  it('returns GRAPH_ACTIVE when TeamworkGraphProvider returns Confluence, Jira, Loom transcript, and SMEs', async () => {
+  it('returns GRAPH_ACTIVE using verified curated queries, dealdesk_* operation names, and non-viewer SME priority', async () => {
+    const seenOperationNames: string[] = [];
+
     const twg = new TeamworkGraphProvider({
       requestJiraAsUser: async (url: Route) => {
         if (url.value.includes('/myself')) {
-          return makeMockApiResponse(200, { accountId: 'user-1' });
+          return makeMockApiResponse(200, { accountId: 'sales-viewer-1' });
         }
         if (url.value.includes('tenant_info')) {
-          return makeMockApiResponse(200, { cloudId: 'cloud-123' });
+          throw new Error('tenant_info should not be called when input.cloudId is provided');
         }
         return makeMockApiResponse(200, {
           id: '10001',
@@ -384,70 +544,158 @@ describe('Phase 3: Resilient Context Provider (TWG + Silent-Omission Fallback + 
           }
         });
       },
-      requestTeamworkGraph: async (query: string) => {
-        if (query.includes('atlassianUserInTeams')) {
-          return makeMockApiResponse(200, {
-            data: {
-              atlassianUserInTeams: {
-                edges: [{ node: { id: 'team-sec', displayName: 'Security Team' } }]
-              }
-            }
-          });
+      requestTeamworkGraph: async (
+        _query: string,
+        _variables?: Record<string, unknown>,
+        operationName?: string
+      ) => {
+        expect(operationName).toBeDefined();
+        expect(operationName).toMatch(/^dealdesk_[a-zA-Z0-9]+$/);
+        if (operationName) {
+          seenOperationNames.push(operationName);
         }
-        if (query.includes('jiraWorkItem')) {
+
+        if (operationName === OP_WORK_ITEM_HIERARCHY) {
           return makeMockApiResponse(200, {
             data: {
-              jiraWorkItem: {
-                id: 'ari:cloud:jira:cloud-123:issue/10002',
-                key: 'ENG-42',
-                summary: 'Enterprise SSO v2',
-                url: 'https://tochi-3000.atlassian.net/browse/ENG-42',
-                dueDate: '2027-06-29',
-                status: { name: 'In Progress' },
-                assignee: { accountId: 'sme-alex', displayName: 'Alex Chen' },
-                sprint: { endDate: '2027-06-15' },
-                goals: {
-                  edges: [{ node: { id: 'goal-1', name: 'Zero Trust', targetDate: '2027-06-29' } }]
-                },
-                documents: {
-                  edges: [
-                    {
-                      node: {
-                        id: 'ari:cloud:confluence::page/555',
-                        title: 'SOC2 & SSO Architecture',
-                        url: 'https://tochi-3000.atlassian.net/wiki/spaces/SEC/pages/555',
-                        lastUpdated: '2026-11-01T00:00:00Z',
-                        excerpt: 'SAML 2.0 and OIDC are supported.',
-                        owner: { displayName: 'Alex Chen' }
+              jiraWorkItemHierarchy: {
+                edges: [
+                  {
+                    node: {
+                      id: 'ari:cloud:jira:cloud-123:issue/10002',
+                      key: 'ENG-42',
+                      summary: 'Enterprise SSO v2',
+                      webUrl: 'https://tochi-3000.atlassian.net/browse/ENG-42',
+                      dueAt: '2027-06-29T00:00:00Z',
+                      status: { name: 'In Progress' },
+                      assignee: {
+                        id: 'ari:cloud:identity::user/sme-alex',
+                        name: 'Alex Chen'
                       }
                     }
-                  ]
-                },
-                loomVideos: { edges: [] }
-              }
-            }
-          });
-        }
-        return makeMockApiResponse(200, {
-          data: {
-            loomVideo: {
-              id: 'ari:cloud:loom::video/loomvid1234567890abcdef',
-              name: 'SSO Architecture Walkthrough',
-              url: 'https://www.loom.com/share/loomvid1234567890abcdef',
-              createdAt: '2026-11-10T00:00:00Z',
-              transcript: {
-                transcriptLanguage: 'en',
-                phrases: [
-                  {
-                    speaker: 'Alex Chen',
-                    timestamp: 134,
-                    text: 'Enterprise SSO v2 SAML support lands in June 2027.'
                   }
                 ]
               }
             }
-          }
-        });
+          });
+        }
+
+        if (operationName === OP_WORK_ITEM_GOALS) {
+          return makeMockApiResponse(200, {
+            data: {
+              jiraWorkItemGoals: {
+                edges: [
+                  {
+                    node: {
+                      id: 'ari:cloud:goal::goal/1',
+                      name: 'Zero Trust SSO',
+                      key: 'GOAL-1',
+                      url: 'https://tochi-3000.atlassian.net/goals/1',
+                      dueDateStartedAt: '2027-04-01T00:00:00Z',
+                      dueDateEndedAt: '2027-06-29T00:00:00Z',
+                      owner: {
+                        id: 'ari:cloud:identity::user/sme-goal-owner',
+                        name: 'Priya GoalOwner'
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          });
+        }
+
+        if (operationName === OP_OBJECTS_BY_ARIS) {
+          return makeMockApiResponse(200, {
+            data: {
+              objects: [
+                {
+                  id: 'ari:cloud:jira:cloud-123:issue/10001',
+                  data: {
+                    __typename: 'JiraWorkItem',
+                    id: 'ari:cloud:jira:cloud-123:issue/10001',
+                    key: 'DEAL-1',
+                    summary: 'Acme Deal Desk',
+                    webUrl: 'https://tochi-3000.atlassian.net/browse/DEAL-1',
+                    status: { name: 'In Progress' },
+                    assignee: {
+                      id: 'ari:cloud:identity::user/sales-viewer-1',
+                      name: 'Sam Sales'
+                    }
+                  }
+                },
+                {
+                  id: 'ari:cloud:confluence:cloud-123:page/555',
+                  data: {
+                    __typename: 'ConfluencePage',
+                    id: 'ari:cloud:confluence:cloud-123:page/555',
+                    title: 'SOC2 & SSO Architecture',
+                    webUrl: 'https://tochi-3000.atlassian.net/wiki/spaces/SEC/pages/555',
+                    lastUpdatedAt: '2026-11-01T00:00:00Z',
+                    owner: {
+                      id: 'ari:cloud:identity::user/sme-alex',
+                      name: 'Alex Chen'
+                    }
+                  }
+                },
+                {
+                  id: 'ari:cloud:loom::video/loomvid1234567890abcdef',
+                  data: {
+                    __typename: 'LoomVideo',
+                    id: 'ari:cloud:loom::video/loomvid1234567890abcdef',
+                    name: 'SSO Architecture Walkthrough',
+                    url: 'https://www.loom.com/share/loomvid1234567890abcdef',
+                    createdAt: '2026-11-10T00:00:00Z',
+                    owner: {
+                      id: 'ari:cloud:identity::user/sme-alex',
+                      name: 'Alex Chen'
+                    },
+                    transcript: {
+                      phrases: [
+                        {
+                          speakerName: 'Alex Chen',
+                          ts: 134.8,
+                          value: 'Enterprise SSO v2 SAML support lands in June 2027.'
+                        }
+                      ]
+                    }
+                  }
+                }
+              ]
+            }
+          });
+        }
+
+        if (operationName === OP_USER_CONTENT) {
+          return makeMockApiResponse(200, {
+            data: { atlassianUserContent: { edges: [] } }
+          });
+        }
+
+        if (operationName === OP_USER_LOOM_VIDEOS) {
+          return makeMockApiResponse(200, {
+            data: { atlassianUserCreatedLoomVideos: { edges: [] } }
+          });
+        }
+
+        if (operationName === OP_CONFLUENCE_PAGE_OWNERS) {
+          return makeMockApiResponse(200, {
+            data: {
+              confluencePageOwners: {
+                edges: [
+                  {
+                    node: {
+                      id: 'ari:cloud:identity::user/sme-sec-lead',
+                      name: 'Morgan Security'
+                    }
+                  }
+                ]
+              }
+            }
+          });
+        }
+
+        return makeMockApiResponse(200, { data: {} });
       }
     });
 
@@ -465,18 +713,30 @@ describe('Phase 3: Resilient Context Provider (TWG + Silent-Omission Fallback + 
 
     const bundle = await composite.getContext({
       issueKey: 'DEAL-1',
+      cloudId: 'cloud-123',
+      confluencePageAris: ['ari:cloud:confluence:cloud-123:page/555'],
       questionText: 'Do you support Enterprise SSO SAML?',
       category: 'Security'
     });
 
     expect(bundle.providerHealth).toBe('GRAPH_ACTIVE');
     expect(bundle.diagnostics.fallbackUsed).toBe(false);
+    expect(seenOperationNames).toContain(OP_OBJECTS_BY_ARIS);
+    expect(seenOperationNames).toContain(OP_WORK_ITEM_HIERARCHY);
+    expect(seenOperationNames).toContain(OP_WORK_ITEM_GOALS);
+    expect(seenOperationNames).toContain(OP_CONFLUENCE_PAGE_OWNERS);
     expect(bundle.confluenceDocs).toHaveLength(1);
-    expect(bundle.roadmapItems[0]?.key).toBe('ENG-42');
+    expect(bundle.confluenceDocs[0]?.lastUpdatedAt).toBe('2026-11-01T00:00:00Z');
+    const eng42 = bundle.roadmapItems.find((item) => item.key === 'ENG-42');
+    expect(eng42?.dueDate).toBe('2027-06-29');
     expect(bundle.loomTranscripts[0]?.timestampedUrl).toBe(
       'https://www.loom.com/share/loomvid1234567890abcdef?t=134'
     );
-    expect(bundle.candidateSmes.some((s) => s.accountId === 'sme-alex')).toBe(true);
+    expect(bundle.loomTranscripts[0]?.speakerName).toBe('Alex Chen');
+    // Non-viewer SMEs must sort ahead of the sales viewer
+    expect(bundle.candidateSmes[0]?.accountId).not.toBe('sales-viewer-1');
+    expect(bundle.candidateSmes.some((s) => s.accountId === 'sme-sec-lead')).toBe(true);
+    expect(bundle.candidateSmes.some((s) => s.displayName === 'Security Team')).toBe(false);
   });
 
   it('auto-switches to FALLBACK_MODE on TWG HTTP 200 silent omission or HTTP 500 without throwing', async () => {
@@ -493,8 +753,9 @@ describe('Phase 3: Resilient Context Provider (TWG + Silent-Omission Fallback + 
       requestTeamworkGraph: async () =>
         makeMockApiResponse(200, {
           data: {
-            atlassianUserInTeams: null,
-            jiraWorkItem: null
+            objects: [],
+            atlassianUserContent: { edges: [] },
+            atlassianUserCreatedLoomVideos: { edges: [] }
           }
         })
     });
@@ -569,6 +830,7 @@ describe('Phase 3: Resilient Context Provider (TWG + Silent-Omission Fallback + 
     expect(jiraCalls[0]?.path).toBe('/rest/api/3/search/jql');
     expect(jiraCalls[0]?.body).not.toContain('1=1');
     expect(confluenceCalls[0]).toContain('/wiki/rest/api/search?cql=');
+    expect(confluenceCalls[0]).toContain('expand=content.history.lastUpdated');
     expect(bundle.candidateSmes.some((s) => s.accountId === 'lead-1')).toBe(true);
 
     // Also verify HTTP 500 TWG error falls back cleanly without throwing
@@ -585,48 +847,55 @@ describe('Phase 3: Resilient Context Provider (TWG + Silent-Omission Fallback + 
     expect(errorBundle.roadmapItems).toHaveLength(1);
   });
 
-  it('backfills GRAPH_PARTIAL and handles Confluence 403 inside RestFallbackProvider cleanly', async () => {
+  it('preserves TWG Loom & partial evidence when sub-queries fail and backfills GRAPH_PARTIAL cleanly', async () => {
     const partialTwg = new TeamworkGraphProvider({
       requestJiraAsUser: async (url: Route) => {
         if (url.value.includes('/myself')) {
           return makeMockApiResponse(200, { accountId: 'user-1' });
         }
-        return makeMockApiResponse(200, { id: '10001', fields: {} });
+        return makeMockApiResponse(200, {
+          id: '10001',
+          fields: {
+            description: 'Video: https://www.loom.com/share/loomonly1234567890'
+          }
+        });
       },
-      requestTeamworkGraph: async (query: string) => {
-        if (query.includes('jiraWorkItem')) {
+      requestTeamworkGraph: async (
+        _query: string,
+        _variables?: Record<string, unknown>,
+        operationName?: string
+      ) => {
+        if (operationName === OP_USER_CONTENT) {
+          // Simulate a partial sub-query HTTP 500 while Loom objects succeed
+          return makeMockApiResponse(500, { message: 'User content index busy' });
+        }
+        if (operationName === OP_OBJECTS_BY_ARIS) {
           return makeMockApiResponse(200, {
             data: {
-              jiraWorkItem: {
-                id: 'ari:cloud:jira:default:issue/10001',
-                key: 'DEAL-1',
-                summary: 'Deal Ticket',
-                status: { name: 'Open' },
-                documents: { edges: [] },
-                loomVideos: {
-                  edges: [{ node: { id: 'loomonly1234567890' } }]
+              objects: [
+                {
+                  id: 'ari:cloud:loom::video/loomonly1234567890',
+                  data: {
+                    __typename: 'LoomVideo',
+                    id: 'ari:cloud:loom::video/loomonly1234567890',
+                    name: 'Loom Answer',
+                    url: 'https://www.loom.com/share/loomonly1234567890',
+                    transcript: {
+                      phrases: [
+                        {
+                          speakerName: 'Alex',
+                          ts: 15,
+                          value: 'Encryption uses AES-256.'
+                        }
+                      ]
+                    }
+                  }
                 }
-              }
+              ]
             }
           });
         }
-        if (query.includes('loomVideo')) {
-          return makeMockApiResponse(200, {
-            data: {
-              loomVideo: {
-                id: 'ari:cloud:loom::video/loomonly1234567890',
-                name: 'Loom Answer',
-                url: 'https://www.loom.com/share/loomonly1234567890',
-                transcript: {
-                  phrases: [
-                    { speaker: 'Alex', timestamp: 15, text: 'Encryption uses AES-256.' }
-                  ]
-                }
-              }
-            }
-          });
-        }
-        return makeMockApiResponse(200, { data: { atlassianUserInTeams: { edges: [] } } });
+        return makeMockApiResponse(200, { data: {} });
       }
     });
 
@@ -652,13 +921,18 @@ describe('Phase 3: Resilient Context Provider (TWG + Silent-Omission Fallback + 
     const composite = new ResilientContextProvider(partialTwg, partialRest);
     const bundle = await composite.getContext({
       issueKey: 'DEAL-1',
+      cloudId: 'cloud-123',
       questionText: 'Do you support AES-256 encryption?'
     });
 
     expect(bundle.providerHealth).toBe('GRAPH_PARTIAL');
     expect(bundle.loomTranscripts).toHaveLength(1);
+    expect(bundle.loomTranscripts[0]?.timestampedUrl).toBe(
+      'https://www.loom.com/share/loomonly1234567890?t=15'
+    );
     expect(bundle.roadmapItems.some((item) => item.key === 'ENG-88')).toBe(true);
     expect(bundle.confluenceDocs).toEqual([]);
     expect(bundle.diagnostics.warnings.some((w) => w.includes('403'))).toBe(true);
+    expect(bundle.diagnostics.warnings.some((w) => w.includes('500'))).toBe(true);
   });
 });

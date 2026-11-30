@@ -54,12 +54,17 @@ function deduplicateCitations(
     }
 
     const existingMs = parseTimestampMs(existing.sourceUpdatedAt);
-    const candidateMs = parseTimestampMs(item.sourceUpdatedAt);
-    if (candidateMs !== null && (existingMs === null || candidateMs > existingMs)) {
+    const candidateUpdatedAt = item.sourceUpdatedAt;
+    const candidateMs = parseTimestampMs(candidateUpdatedAt);
+    if (
+      typeof candidateUpdatedAt === 'string' &&
+      candidateMs !== null &&
+      (existingMs === null || candidateMs > existingMs)
+    ) {
       byAri.set(ari, {
         sourceType: existing.sourceType,
         sourceAri: ari,
-        sourceUpdatedAt: item.sourceUpdatedAt ?? null
+        sourceUpdatedAt: candidateUpdatedAt
       });
     }
   }
@@ -80,7 +85,7 @@ function mapScoreToLevel(score: number): ConfidenceLevel {
 /**
  * Objective, server-side evidence confidence rubric (0–100).
  * - Zero valid citations -> forced LOW (0)
- * - Base: Confluence (+45), Loom (+35), Jira/Goal-only (+30), +15 corroboration (>=2 distinct ARIs)
+ * - Base: Confluence (+60), Loom (+45), Jira/Goal-only (+35), +20 corroboration (>=2 distinct ARIs)
  * - Freshness decay on freshest source: >180d (-15), >365d (-30)
  * - Conflict override: caps score at 59 (MEDIUM) so conflicting promises never look HIGH
  */
@@ -110,16 +115,16 @@ export function computeConfidenceScore(input: {
 
   let basePoints = 0;
   if (hasConfluence) {
-    basePoints += 45;
+    basePoints += 60;
   }
   if (hasLoom) {
-    basePoints += 35;
+    basePoints += 45;
   }
   if (!hasConfluence && !hasLoom) {
-    basePoints = 30;
+    basePoints = 35;
   }
 
-  const corroborationPoints = uniqueCitations.length >= 2 ? 15 : 0;
+  const corroborationPoints = uniqueCitations.length >= 2 ? 20 : 0;
 
   const refMs = (input.referenceDate ?? new Date()).getTime();
   let freshestAgeDays: number | null = null;

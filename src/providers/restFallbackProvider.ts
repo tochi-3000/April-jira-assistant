@@ -242,7 +242,7 @@ export class RestFallbackProvider implements ContextProvider {
         : Promise.resolve(null);
 
     const confluenceSearchPromise = this.requestConfluence(
-      route`/wiki/rest/api/search?cql=${cql}&limit=${maxPerSource}`,
+      route`/wiki/rest/api/search?cql=${cql}&limit=${maxPerSource}&expand=content.history.lastUpdated`,
       { headers: { Accept: 'application/json' } }
     );
 
