@@ -1027,6 +1027,35 @@ export class RfpRepository {
     }
   }
 
+  async listCitationsByRun(
+    runId: string,
+    pagination?: PaginationInput
+  ): Promise<PaginatedResult<RfpCitationRecord>> {
+    const startedAt = Date.now();
+    const normalizedRunId = assertNonEmptyString(runId, 'runId');
+    const { limit, offset } = normalizePagination(pagination);
+
+    try {
+      const result = await this.db
+        .prepare<RfpCitationRecord>(
+          `SELECT id, question_id, run_id, source_type, source_ari, source_url,
+                  title, excerpt, timestamp_sec, source_updated_at, created_at
+           FROM rfp_citations
+           WHERE run_id = ?
+           ORDER BY created_at ASC
+           LIMIT ? OFFSET ?`
+        )
+        .bindParams(normalizedRunId, limit + 1, offset)
+        .execute();
+
+      return paginateSlice(result.rows.map(mapCitationRow), limit, offset);
+    } catch (error) {
+      return this.rethrowDbError('rfp_citations_list_by_run_failed', error, startedAt, {
+        runId: normalizedRunId
+      });
+    }
+  }
+
   async listAuditLogByRun(
     runId: string,
     pagination?: PaginationInput

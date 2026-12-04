@@ -501,6 +501,15 @@ class InMemoryForgeSqlExecutor implements SqlExecutor {
       return makeUpdateResult(inserted) as unknown as Result<T>;
     }
 
+    if (/^SELECT .+ FROM rfp_citations WHERE run_id = \?/i.test(normalized)) {
+      const [runId, limit, offset] = params as [string, number, number];
+      const matches = [...this.citations.values()]
+        .filter((c) => c.run_id === runId)
+        .sort((a, b) => a.created_at.localeCompare(b.created_at))
+        .slice(offset, offset + limit);
+      return { rows: matches as unknown as Result<T>['rows'] };
+    }
+
     if (/^DELETE FROM rfp_retrieved_evidence WHERE question_id = \?/i.test(normalized)) {
       const questionId = String(params[0]);
       let deleted = 0;

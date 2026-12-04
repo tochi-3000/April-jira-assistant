@@ -1,276 +1,719 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { invoke, rovo } from '@forge/bridge';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { rovo } from '@forge/bridge';
+import { invokeResolver, triggerBase64Download } from './api';
+import { AuditTrailDrawer } from './components/AuditTrailDrawer';
+import { HeaderTelemetry } from './components/HeaderTelemetry';
+import { RfpReviewTable } from './components/RfpReviewTable';
+import { RovoFallbackBanner } from './components/RovoFallbackBanner';
+import {
+  AuditLogEntryView,
+  DiagnosticResponse,
+  FilterTab,
+  ResolverResponse,
+  RfpRunView,
+  WorkspacePayload,
+  WorkspaceQuestionView
+} from './types';
 
-interface ProbeView {
-  status: string;
-  latencyMs: number;
-  errorCode: string | null;
-  detail: string;
-}
-
-interface DiagnosticResponse {
-  issueKey: string | null;
-  checkedAt: string;
-  overallStatus: 'READY' | 'DEGRADED_FALLBACK' | 'ERROR';
-  jira: ProbeView & {
-    accountId: string | null;
-    displayName: string | null;
-    issueSummary: string | null;
-  };
-  teamworkGraph: ProbeView & {
-    teamCount: number;
-  };
-  forgeSql: ProbeView;
-}
-
-const BADGE_COLORS: Record<string, { bg: string; fg: string }> = {
-  READY: { bg: '#E3FCEF', fg: '#006644' },
-  OK: { bg: '#E3FCEF', fg: '#006644' },
-  GRAPH_ACTIVE: { bg: '#E3FCEF', fg: '#006644' },
-  DEGRADED_FALLBACK: { bg: '#FFFAE6', fg: '#974F0C' },
-  DEGRADED: { bg: '#FFFAE6', fg: '#974F0C' },
-  GRAPH_EMPTY_OR_SCOPES_MISSING: { bg: '#FFFAE6', fg: '#974F0C' },
-  UNAVAILABLE: { bg: '#FFFAE6', fg: '#974F0C' },
-  ERROR: { bg: '#FFEBE6', fg: '#BF2600' }
-};
-
-function StatusBadge({ label }: { label: string }) {
-  const palette = BADGE_COLORS[label] ?? { bg: '#DFE1E6', fg: '#172B4D' };
-  return (
-    <span
-      style={{
-        display: 'inline-block',
-        padding: '2px 8px',
-        borderRadius: '4px',
-        fontSize: '11px',
-        fontWeight: 700,
-        letterSpacing: '0.02em',
-        backgroundColor: palette.bg,
-        color: palette.fg
-      }}
-    >
-      {label}
-    </span>
-  );
+function readFileAsBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result !== 'string') {
+        reject(new Error('Failed to read file as base64.'));
+        return;
+      }
+      const commaIdx = reader.result.indexOf(',');
+      resolve(commaIdx >= 0 ? reader.result.slice(commaIdx + 1) : reader.result);
+    };
+    reader.onerror = () => reject(new Error('Failed to read selected file.'));
+    reader.readAsDataURL(file);
+  });
 }
 
 export function App(): React.ReactElement {
-  const [data, setData] = useState<DiagnosticResponse | null>(null);
+  const [workspace, setWorkspace] = useState<WorkspacePayload | null>(null);
+  const [selectedRunId, setSelectedRunId] = useState<string | undefined>(undefined);
   const [loading, setLoading] = useState<boolean>(true);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [rovoFeedback, setRovoFeedback] = useState<string | null>(null);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [successBanner, setSuccessBanner] = useState<string | null>(null);
+  const [filter, setFilter] = useState<FilterTab>('ALL');
 
-  const runDiagnostics = useCallback(async () => {
-    setLoading(true);
-    setErrorMsg(null);
-    try {
-      const response = await invoke<DiagnosticResponse>('runPhase0Diagnostics');
-      const unwrapped =
-        typeof response === 'object' && response !== null && 'body' in response
-          ? response.body
-          : response;
-      setData(unwrapped);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to invoke Phase 0 diagnostics.');
-    } finally {
-      setLoading(false);
+  const [uploading, setUploading] = useState<boolean>(false);
+  const [rovoPolling, setRovoPolling] = useState<boolean>(false);
+  const [rovoFallbackMsg, setRovoFallbackMsg] = useState<string | null>(null);
+  const [deterministicScanning, setDeterministicScanning] = useState<boolean>(false);
+  const [exporting, setExporting] = useState<boolean>(false);
+  const [exportConfirmInfo, setExportConfirmInfo] = useState<{
+    unapprovedCount: number;
+    unresolvedConflictCount: number;
+  } | null>(null);
+
+  const [busyRowId, setBusyRowId] = useState<string | null>(null);
+  const [staleConflictRow, setStaleConflictRow] = useState<{
+    questionId: string;
+    expectedVersion: number;
+    currentVersion: number;
+  } | null>(null);
+
+  const [showAuditDrawer, setShowAuditDrawer] = useState<boolean>(false);
+  const [auditEntries, setAuditEntries] = useState<AuditLogEntryView[]>([]);
+  const [auditLoading, setAuditLoading] = useState<boolean>(false);
+
+  const [showDiagnostics, setShowDiagnostics] = useState<boolean>(false);
+  const [diagnostics, setDiagnostics] = useState<DiagnosticResponse | null>(null);
+  const [diagnosticsLoading, setDiagnosticsLoading] = useState<boolean>(false);
+
+  const rovoPollRef = useRef<number | null>(null);
+  const parsePollRef = useRef<number | null>(null);
+
+  const stopRovoPolling = useCallback(() => {
+    if (rovoPollRef.current !== null) {
+      window.clearInterval(rovoPollRef.current);
+      rovoPollRef.current = null;
+    }
+    setRovoPolling(false);
+  }, []);
+
+  const stopParsePolling = useCallback(() => {
+    if (parsePollRef.current !== null) {
+      window.clearInterval(parsePollRef.current);
+      parsePollRef.current = null;
     }
   }, []);
 
-  useEffect(() => {
-    void runDiagnostics();
-  }, [runDiagnostics]);
+  const loadWorkspace = useCallback(
+    async (runIdOverride?: string, silent = false) => {
+      if (!silent) {
+        setLoading(true);
+      }
+      try {
+        const targetRunId = runIdOverride ?? selectedRunId;
+        const res = await invokeResolver<ResolverResponse<WorkspacePayload>>(
+          'getDealDeskWorkspace',
+          targetRunId ? { runId: targetRunId } : {}
+        );
+        if (!res.ok) {
+          setErrorBanner(res.error);
+          return;
+        }
+        setWorkspace({
+          issueKey: res.issueKey,
+          issueSummary: res.issueSummary,
+          attachments: res.attachments,
+          runs: res.runs,
+          activeRun: res.activeRun,
+          questions: res.questions,
+          summary: res.summary
+        });
+        if (res.activeRun) {
+          setSelectedRunId(res.activeRun.id);
+        }
+        setErrorBanner(null);
+      } catch (err) {
+        setErrorBanner(err instanceof Error ? err.message : 'Failed to load Deal Desk workspace.');
+      } finally {
+        if (!silent) {
+          setLoading(false);
+        }
+      }
+    },
+    [selectedRunId]
+  );
 
-  const handleOpenRovo = async () => {
-    setRovoFeedback(null);
+  useEffect(() => {
+    void loadWorkspace();
+    return () => {
+      stopRovoPolling();
+      stopParsePolling();
+    };
+  }, [loadWorkspace, stopRovoPolling, stopParsePolling]);
+
+  // Poll while an uploaded spreadsheet is still PARSING in @forge/events
+  useEffect(() => {
+    if (workspace?.activeRun?.status !== 'PARSING') {
+      stopParsePolling();
+      return;
+    }
+    if (parsePollRef.current === null) {
+      parsePollRef.current = window.setInterval(() => {
+        void loadWorkspace(workspace.activeRun?.id, true);
+      }, 3000);
+    }
+  }, [workspace?.activeRun?.status, workspace?.activeRun?.id, loadWorkspace, stopParsePolling]);
+
+  // Stop Rovo polling automatically once pending count reaches 0
+  useEffect(() => {
+    if (rovoPolling && workspace && workspace.summary.pending === 0) {
+      stopRovoPolling();
+      setSuccessBanner('Rovo finished drafting all pending RFP questions.');
+    }
+  }, [rovoPolling, workspace, stopRovoPolling]);
+
+  const handleEnqueueAttachment = async (attachmentId: string) => {
+    setUploading(true);
+    setErrorBanner(null);
+    setSuccessBanner(null);
+    try {
+      const res = await invokeResolver<ResolverResponse<{ run: RfpRunView; deduplicated: boolean }>>(
+        'enqueueExistingAttachment',
+        { attachmentId }
+      );
+      if (!res.ok) {
+        setErrorBanner(res.error);
+        return;
+      }
+      setSelectedRunId(res.run.id);
+      setSuccessBanner(
+        res.deduplicated
+          ? `Loaded existing run for "${res.run.file_name}".`
+          : `Queued "${res.run.file_name}" for async parsing...`
+      );
+      await loadWorkspace(res.run.id);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Failed to enqueue attachment.');
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const handleUploadFile = async (file: File) => {
+    setUploading(true);
+    setErrorBanner(null);
+    setSuccessBanner(null);
+    try {
+      const contentBase64 = await readFileAsBase64(file);
+      const res = await invokeResolver<ResolverResponse<{ run: RfpRunView; deduplicated: boolean }>>(
+        'uploadAndEnqueueRfp',
+        {
+          fileName: file.name,
+          contentBase64,
+          mimeType: file.type || undefined
+        }
+      );
+      if (!res.ok) {
+        setErrorBanner(res.error);
+        return;
+      }
+      setSelectedRunId(res.run.id);
+      setSuccessBanner(`Attached "${res.run.file_name}" to Jira and queued async parsing...`);
+      await loadWorkspace(res.run.id);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Failed to upload RFP spreadsheet.');
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const handleDraftWithRovo = async () => {
+    if (!workspace?.activeRun) return;
+    setErrorBanner(null);
+    setSuccessBanner(null);
+    setRovoFallbackMsg(null);
+
     try {
       const enabled = await rovo.isEnabled();
       if (!enabled) {
-        setRovoFeedback(
-          'Rovo is not enabled on this Atlassian site. Deterministic Jira/Confluence fallback remains active.'
+        setRovoFallbackMsg(
+          'Rovo is not enabled on this Atlassian site. Use the Deterministic Context & Conflict Scan button to verify rows without Rovo.'
         );
         return;
       }
 
-      const targetIssue = data?.issueKey ?? 'this Jira issue';
       await rovo.open({
         type: 'forge',
         agentKey: 'deal-desk-agent',
         agentName: 'Deal Desk Verifier',
-        prompt: `Run Phase 0 context verification for ${targetIssue} using health-check-context.`
+        prompt: `Triage and draft grounded RFP answers for ${workspace.issueKey} (run ${workspace.activeRun.id}) using rfp-triage.`
       });
+
+      setRovoPolling(true);
+      const targetRunId = workspace.activeRun.id;
+      const startedAt = Date.now();
+      if (rovoPollRef.current !== null) {
+        window.clearInterval(rovoPollRef.current);
+      }
+      rovoPollRef.current = window.setInterval(() => {
+        if (Date.now() - startedAt > 120_000) {
+          stopRovoPolling();
+          return;
+        }
+        void loadWorkspace(targetRunId, true);
+      }, 4000);
     } catch (err) {
-      setRovoFeedback(
-        err instanceof Error
-          ? `Rovo handoff unavailable: ${err.message}`
-          : 'Unable to open Rovo Chat on this site.'
+      const msg = err instanceof Error ? err.message : 'Unable to open Rovo Chat on this site.';
+      setRovoFallbackMsg(
+        `Rovo handoff error (${msg}). You can run the Deterministic Context & Conflict Scan below.`
       );
     }
   };
 
+  const handleRunDeterministicScan = async () => {
+    if (!workspace?.activeRun) return;
+    setDeterministicScanning(true);
+    setErrorBanner(null);
+    setSuccessBanner(null);
+    try {
+      const res = await invokeResolver<
+        ResolverResponse<{
+          processedCount: number;
+          remainingPendingCount: number;
+          conflictsFound: number;
+          providerHealth: string;
+        }>
+      >('runDeterministicScan', {
+        runId: workspace.activeRun.id,
+        maxRows: 10
+      });
+      if (!res.ok) {
+        setErrorBanner(res.error);
+        return;
+      }
+      setSuccessBanner(
+        `Scanned ${res.processedCount} pending row(s) via ${res.providerHealth} (${res.conflictsFound} roadmap conflict(s) flagged, ${res.remainingPendingCount} pending remaining).`
+      );
+      await loadWorkspace(workspace.activeRun.id, true);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Deterministic scan failed.');
+    } finally {
+      setDeterministicScanning(false);
+    }
+  };
+
+  const handleSaveDraft = async (question: WorkspaceQuestionView, draftAnswer: string) => {
+    setBusyRowId(question.id);
+    setErrorBanner(null);
+    setStaleConflictRow(null);
+    try {
+      const res = await invokeResolver<ResolverResponse<{ question: WorkspaceQuestionView }>>(
+        'updateDraftRow',
+        {
+          questionId: question.id,
+          expectedVersion: question.version,
+          draftAnswer
+        }
+      );
+      if (!res.ok) {
+        if (
+          res.errorCode === 'CONFLICT_STALE_VERSION' &&
+          res.expectedVersion !== undefined &&
+          res.currentVersion !== undefined
+        ) {
+          setStaleConflictRow({
+            questionId: question.id,
+            expectedVersion: res.expectedVersion,
+            currentVersion: res.currentVersion
+          });
+        } else {
+          setErrorBanner(res.error);
+        }
+        return;
+      }
+      setSuccessBanner(`Saved draft for Row #${question.row_index} (v${res.question.version}).`);
+      await loadWorkspace(workspace?.activeRun?.id, true);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Failed to save draft.');
+    } finally {
+      setBusyRowId(null);
+    }
+  };
+
+  const handleApproveRow = async (question: WorkspaceQuestionView, draftAnswer: string) => {
+    setBusyRowId(question.id);
+    setErrorBanner(null);
+    setStaleConflictRow(null);
+    try {
+      const res = await invokeResolver<ResolverResponse<{ question: WorkspaceQuestionView }>>(
+        'approveRow',
+        {
+          questionId: question.id,
+          expectedVersion: question.version,
+          draftAnswer
+        }
+      );
+      if (!res.ok) {
+        if (
+          res.errorCode === 'CONFLICT_STALE_VERSION' &&
+          res.expectedVersion !== undefined &&
+          res.currentVersion !== undefined
+        ) {
+          setStaleConflictRow({
+            questionId: question.id,
+            expectedVersion: res.expectedVersion,
+            currentVersion: res.currentVersion
+          });
+        } else {
+          setErrorBanner(res.error);
+        }
+        return;
+      }
+      setSuccessBanner(`Approved Row #${question.row_index}.`);
+      await loadWorkspace(workspace?.activeRun?.id, true);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Failed to approve row.');
+    } finally {
+      setBusyRowId(null);
+    }
+  };
+
+  const handleBulkApproveSafe = async () => {
+    if (!workspace?.activeRun) return;
+    const safeRows = workspace.questions.filter(
+      (q) =>
+        q.status === 'DRAFTED' &&
+        !q.conflict_flag &&
+        Boolean(q.draft_answer && q.draft_answer.trim())
+    );
+    if (safeRows.length === 0) return;
+
+    setBusyRowId('__bulk__');
+    setErrorBanner(null);
+    try {
+      const res = await invokeResolver<
+        ResolverResponse<{
+          approvedIds: string[];
+          skippedConflictIds: string[];
+          staleVersionIds: string[];
+        }>
+      >('bulkApproveRows', {
+        runId: workspace.activeRun.id,
+        items: safeRows.map((q) => ({ questionId: q.id, expectedVersion: q.version }))
+      });
+      if (!res.ok) {
+        setErrorBanner(res.error);
+        return;
+      }
+      setSuccessBanner(
+        `Approved ${res.approvedIds.length} conflict-free row(s)${res.staleVersionIds.length > 0 ? ` (${res.staleVersionIds.length} skipped due to newer edits)` : ''}.`
+      );
+      await loadWorkspace(workspace.activeRun.id, true);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Bulk approve failed.');
+    } finally {
+      setBusyRowId(null);
+    }
+  };
+
+  const handleEscalateRow = async (question: WorkspaceQuestionView, reason: string) => {
+    setBusyRowId(question.id);
+    setErrorBanner(null);
+    try {
+      const res = await invokeResolver<
+        ResolverResponse<{ escalationIssueKey: string; deduplicated: boolean }>
+      >('escalateRowManual', {
+        questionId: question.id,
+        reason
+      });
+      if (!res.ok) {
+        setErrorBanner(res.error);
+        return;
+      }
+      setSuccessBanner(
+        res.deduplicated
+          ? `Row #${question.row_index} already escalated to ${res.escalationIssueKey}.`
+          : `Created SME subtask ${res.escalationIssueKey} with Loom recording prompt.`
+      );
+      await loadWorkspace(workspace?.activeRun?.id, true);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Failed to escalate row.');
+    } finally {
+      setBusyRowId(null);
+    }
+  };
+
+  const handleResyncLoom = async (question: WorkspaceQuestionView) => {
+    setBusyRowId(question.id);
+    setErrorBanner(null);
+    try {
+      const res = await invokeResolver<
+        ResolverResponse<{ syncedLoomCount: number; question: WorkspaceQuestionView }>
+      >('resyncLoomAnswer', {
+        questionId: question.id
+      });
+      if (!res.ok) {
+        setErrorBanner(res.error);
+        return;
+      }
+      setSuccessBanner(
+        `Synced ${res.syncedLoomCount} Loom transcript match(es) from ${question.escalation_issue_key} into Row #${question.row_index}.`
+      );
+      await loadWorkspace(workspace?.activeRun?.id, true);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Failed to re-sync Loom answer.');
+    } finally {
+      setBusyRowId(null);
+    }
+  };
+
+  const handleExportSpreadsheet = async (forceIncludeUnapproved = false) => {
+    if (!workspace?.activeRun) return;
+    setExporting(true);
+    setErrorBanner(null);
+    setExportConfirmInfo(null);
+    try {
+      const res = await invokeResolver<
+        ResolverResponse<{
+          fileName: string;
+          attachmentId: string | null;
+          rowCount: number;
+          csvContentBase64: string;
+          mimeType: string;
+        }>
+      >('exportApprovedSpreadsheet', {
+        runId: workspace.activeRun.id,
+        forceIncludeUnapproved
+      });
+
+      if (!res.ok) {
+        if (res.errorCode === 'UNAPPROVED_ROWS_REMAIN') {
+          setExportConfirmInfo({
+            unapprovedCount: res.unapprovedCount ?? 0,
+            unresolvedConflictCount: res.unresolvedConflictCount ?? 0
+          });
+        } else {
+          setErrorBanner(res.error);
+        }
+        return;
+      }
+
+      triggerBase64Download(res.csvContentBase64, res.fileName, res.mimeType);
+      setSuccessBanner(
+        `Attached sanitized CSV "${res.fileName}" (${res.rowCount} rows) to ${workspace.issueKey} and started download.`
+      );
+      await loadWorkspace(workspace.activeRun.id, true);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Failed to export spreadsheet.');
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const handleToggleAuditDrawer = async () => {
+    const nextOpen = !showAuditDrawer;
+    setShowAuditDrawer(nextOpen);
+    if (!nextOpen || !workspace?.activeRun) return;
+
+    setAuditLoading(true);
+    try {
+      const res = await invokeResolver<
+        ResolverResponse<{ items: AuditLogEntryView[]; hasMore: boolean }>
+      >('getAuditTrail', {
+        runId: workspace.activeRun.id,
+        limit: 100,
+        offset: 0
+      });
+      if (res.ok) {
+        setAuditEntries(res.items);
+      } else {
+        setErrorBanner(res.error);
+      }
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Failed to load audit trail.');
+    } finally {
+      setAuditLoading(false);
+    }
+  };
+
+  const handleToggleDiagnostics = async () => {
+    const nextOpen = !showDiagnostics;
+    setShowDiagnostics(nextOpen);
+    if (!nextOpen || diagnostics) return;
+
+    setDiagnosticsLoading(true);
+    try {
+      const diag = await invokeResolver<DiagnosticResponse>('runPhase0Diagnostics');
+      setDiagnostics(diag);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Failed to run diagnostics.');
+    } finally {
+      setDiagnosticsLoading(false);
+    }
+  };
+
+  if (loading && !workspace) {
+    return (
+      <div className="dd-shell">
+        <div className="dd-card">Loading Deal Desk &amp; RFP Verifier workspace...</div>
+      </div>
+    );
+  }
+
   return (
-    <div
-      style={{
-        fontFamily:
-          '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen, Ubuntu, sans-serif',
-        color: '#172B4D',
-        padding: '12px',
-        fontSize: '13px',
-        lineHeight: 1.45
-      }}
-    >
-      <div
-        style={{
-          display: 'flex',
-          justifyContent: 'space-between',
-          alignItems: 'center',
-          gap: '8px',
-          flexWrap: 'wrap',
-          marginBottom: '12px'
-        }}
-      >
-        <div>
-          <strong style={{ fontSize: '14px' }}>Deal Desk &amp; RFP Verifier — Phase 0 Diagnostics</strong>
-          {data?.issueKey && (
-            <div style={{ color: '#5E6C84', fontSize: '12px' }}>
-              Issue: <code>{data.issueKey}</code>
-              {data.jira.issueSummary ? ` — ${data.jira.issueSummary}` : ''}
-            </div>
-          )}
-        </div>
-        {data && <StatusBadge label={data.overallStatus} />}
-      </div>
-
-      <div style={{ display: 'flex', gap: '8px', marginBottom: '12px', flexWrap: 'wrap' }}>
-        <button
-          type="button"
-          onClick={() => void runDiagnostics()}
-          disabled={loading}
-          style={{
-            padding: '6px 12px',
-            borderRadius: '4px',
-            border: 'none',
-            backgroundColor: '#0052CC',
-            color: '#FFFFFF',
-            fontWeight: 600,
-            cursor: loading ? 'not-allowed' : 'pointer'
+    <main className="dd-shell">
+      {workspace && (
+        <HeaderTelemetry
+          issueKey={workspace.issueKey}
+          issueSummary={workspace.issueSummary}
+          activeRun={workspace.activeRun}
+          runs={workspace.runs}
+          attachments={workspace.attachments}
+          summary={workspace.summary}
+          rovoPolling={rovoPolling}
+          uploading={uploading}
+          exporting={exporting}
+          showAuditDrawer={showAuditDrawer}
+          showDiagnostics={showDiagnostics}
+          onSelectRun={(runId) => {
+            setSelectedRunId(runId);
+            void loadWorkspace(runId);
           }}
-        >
-          {loading ? 'Running Checks...' : 'Re-run Diagnostics'}
-        </button>
+          onEnqueueAttachment={(attachmentId) => void handleEnqueueAttachment(attachmentId)}
+          onUploadFile={(file) => void handleUploadFile(file)}
+          onDraftWithRovo={() => void handleDraftWithRovo()}
+          onExportSpreadsheet={() => void handleExportSpreadsheet(false)}
+          onToggleAuditDrawer={() => void handleToggleAuditDrawer()}
+          onToggleDiagnostics={() => void handleToggleDiagnostics()}
+          onRefresh={() => void loadWorkspace(workspace.activeRun?.id)}
+        />
+      )}
 
-        <button
-          type="button"
-          onClick={() => void handleOpenRovo()}
-          style={{
-            padding: '6px 12px',
-            borderRadius: '4px',
-            border: '1px solid #DFE1E6',
-            backgroundColor: '#F4F5F7',
-            color: '#172B4D',
-            fontWeight: 600,
-            cursor: 'pointer'
-          }}
-        >
-          Test Rovo Agent Handoff
-        </button>
-      </div>
-
-      {errorMsg && (
-        <div
-          style={{
-            padding: '10px',
-            borderRadius: '4px',
-            backgroundColor: '#FFEBE6',
-            color: '#BF2600',
-            marginBottom: '10px'
-          }}
-        >
-          {errorMsg}
+      {errorBanner && (
+        <div className="dd-banner dd-banner-danger" role="alert">
+          <span>{errorBanner}</span>
+          <button type="button" className="dd-btn dd-btn-sm" onClick={() => setErrorBanner(null)}>
+            Dismiss
+          </button>
         </div>
       )}
 
-      {rovoFeedback && (
-        <div
-          style={{
-            padding: '10px',
-            borderRadius: '4px',
-            backgroundColor: '#FFFAE6',
-            color: '#974F0C',
-            marginBottom: '10px'
-          }}
-        >
-          {rovoFeedback}
+      {successBanner && (
+        <div className="dd-banner dd-banner-success" role="status">
+          <span>{successBanner}</span>
+          <button type="button" className="dd-btn dd-btn-sm" onClick={() => setSuccessBanner(null)}>
+            Dismiss
+          </button>
         </div>
       )}
 
-      {data && (
-        <div style={{ display: 'grid', gap: '8px' }}>
-          <ProbeCard
-            title="1. Jira REST API (api.asUser)"
-            status={data.jira.status}
-            latencyMs={data.jira.latencyMs}
-            detail={data.jira.detail}
-            errorCode={data.jira.errorCode}
-          />
-          <ProbeCard
-            title="2. Teamwork Graph API (Curated GraphQL)"
-            status={data.teamworkGraph.status}
-            latencyMs={data.teamworkGraph.latencyMs}
-            detail={data.teamworkGraph.detail}
-            errorCode={data.teamworkGraph.errorCode}
-          />
-          <ProbeCard
-            title="3. Forge SQL (TiDB/MySQL)"
-            status={data.forgeSql.status}
-            latencyMs={data.forgeSql.latencyMs}
-            detail={data.forgeSql.detail}
-            errorCode={data.forgeSql.errorCode}
-          />
-          <div style={{ color: '#6B778C', fontSize: '11px' }}>
-            Last checked: {data.checkedAt}
+      {exportConfirmInfo && (
+        <div className="dd-banner dd-banner-warn" role="alert">
+          <span>
+            <strong>Unapproved Rows Remain:</strong> {exportConfirmInfo.unapprovedCount} row(s) are
+            not yet approved ({exportConfirmInfo.unresolvedConflictCount} with unresolved roadmap
+            conflicts).
+          </span>
+          <div className="dd-actions-row">
+            <button
+              type="button"
+              className="dd-btn dd-btn-warning dd-btn-sm"
+              disabled={exporting}
+              onClick={() => void handleExportSpreadsheet(true)}
+            >
+              Export Anyway (Attach to Jira)
+            </button>
+            <button
+              type="button"
+              className="dd-btn dd-btn-sm"
+              onClick={() => setExportConfirmInfo(null)}
+            >
+              Cancel
+            </button>
           </div>
         </div>
       )}
-    </div>
-  );
-}
 
-function ProbeCard({
-  title,
-  status,
-  latencyMs,
-  detail,
-  errorCode
-}: {
-  title: string;
-  status: string;
-  latencyMs: number;
-  detail: string;
-  errorCode: string | null;
-}) {
-  return (
-    <div
-      style={{
-        border: '1px solid #DFE1E6',
-        borderRadius: '6px',
-        padding: '10px',
-        backgroundColor: '#FFFFFF'
-      }}
-    >
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-        <strong>{title}</strong>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-          <span style={{ color: '#6B778C', fontSize: '11px' }}>{latencyMs} ms</span>
-          <StatusBadge label={status} />
-        </div>
-      </div>
-      <div style={{ marginTop: '4px', color: '#42526E' }}>{detail}</div>
-      {errorCode && (
-        <div style={{ marginTop: '4px', color: '#974F0C', fontSize: '11px' }}>
-          Code: <code>{errorCode}</code>
+      {rovoFallbackMsg && workspace?.activeRun && (
+        <RovoFallbackBanner
+          message={rovoFallbackMsg}
+          scanning={deterministicScanning}
+          hasPendingRows={workspace.summary.pending > 0}
+          onRunDeterministicScan={() => void handleRunDeterministicScan()}
+          onDismiss={() => setRovoFallbackMsg(null)}
+        />
+      )}
+
+      {workspace?.activeRun?.status === 'PARSING' && (
+        <div className="dd-banner dd-banner-info" role="status">
+          <span>
+            Parsing <strong>{workspace.activeRun.file_name}</strong> asynchronously via Forge Events.
+            Rows will appear automatically when ready...
+          </span>
         </div>
       )}
-    </div>
+
+      {workspace?.activeRun?.status === 'FAILED' && (
+        <div className="dd-banner dd-banner-danger" role="alert">
+          <span>
+            Ingestion failed for <strong>{workspace.activeRun.file_name}</strong>:{' '}
+            {workspace.activeRun.error_message ?? 'Unknown error.'}
+          </span>
+        </div>
+      )}
+
+      {showDiagnostics && (
+        <section className="dd-card">
+          <div className="dd-header-top" style={{ marginBottom: '8px' }}>
+            <strong>Platform Diagnostics</strong>
+            <button
+              type="button"
+              className="dd-btn dd-btn-sm"
+              disabled={diagnosticsLoading}
+              onClick={async () => {
+                setDiagnosticsLoading(true);
+                try {
+                  setDiagnostics(await invokeResolver<DiagnosticResponse>('runPhase0Diagnostics'));
+                } finally {
+                  setDiagnosticsLoading(false);
+                }
+              }}
+            >
+              {diagnosticsLoading ? 'Checking...' : 'Re-check'}
+            </button>
+          </div>
+          {diagnostics ? (
+            <div style={{ display: 'grid', gap: '6px', fontSize: '12px' }}>
+              <div>
+                <strong>Overall:</strong> {diagnostics.overallStatus} ·{' '}
+                <strong>Jira:</strong> {diagnostics.jira.status} ({diagnostics.jira.latencyMs} ms) ·{' '}
+                <strong>TWG:</strong> {diagnostics.teamworkGraph.status} (
+                {diagnostics.teamworkGraph.latencyMs} ms) · <strong>SQL:</strong>{' '}
+                {diagnostics.forgeSql.status} ({diagnostics.forgeSql.latencyMs} ms)
+              </div>
+              <div style={{ opacity: 0.8 }}>{diagnostics.teamworkGraph.detail}</div>
+            </div>
+          ) : (
+            <div>Running platform probes...</div>
+          )}
+        </section>
+      )}
+
+      {workspace && !workspace.activeRun && (
+        <section className="dd-card" style={{ textAlign: 'center', padding: '24px' }}>
+          <strong>No RFP questionnaire parsed on {workspace.issueKey} yet.</strong>
+          <div style={{ marginTop: '6px', opacity: 0.8 }}>
+            Upload a <code>.csv</code> or <code>.xlsx</code> questionnaire above (or pick an existing
+            Jira attachment) to start grounding answers with Confluence, Loom, and Jira Roadmap data.
+          </div>
+        </section>
+      )}
+
+      {workspace?.activeRun && workspace.activeRun.status !== 'PARSING' && (
+        <RfpReviewTable
+          questions={workspace.questions}
+          summary={workspace.summary}
+          filter={filter}
+          busyRowId={busyRowId}
+          staleConflictRow={staleConflictRow}
+          onFilterChange={setFilter}
+          onSaveDraft={(q, text) => void handleSaveDraft(q, text)}
+          onApproveRow={(q, text) => void handleApproveRow(q, text)}
+          onEscalateRow={(q, reason) => void handleEscalateRow(q, reason)}
+          onResyncLoom={(q) => void handleResyncLoom(q)}
+          onBulkApproveSafe={() => void handleBulkApproveSafe()}
+          onReloadLatest={() => {
+            setStaleConflictRow(null);
+            void loadWorkspace(workspace.activeRun?.id);
+          }}
+        />
+      )}
+
+      {showAuditDrawer && (
+        <AuditTrailDrawer
+          entries={auditEntries}
+          loading={auditLoading}
+          onClose={() => setShowAuditDrawer(false)}
+        />
+      )}
+    </main>
   );
 }

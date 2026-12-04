@@ -198,6 +198,93 @@ export const GetRfpRunStatusInputSchema = z.object({
 
 export type GetRfpRunStatusInput = z.infer<typeof GetRfpRunStatusInputSchema>;
 
+// UI-only resolver schemas (never exposed as Rovo actions)
+export const GetDealDeskWorkspaceInputSchema = z.object({
+  issueKey: IssueKeySchema.optional(),
+  runId: z.string().uuid('Invalid runId format').optional()
+});
+
+export type GetDealDeskWorkspaceInput = z.infer<typeof GetDealDeskWorkspaceInputSchema>;
+
+export const UpdateDraftRowInputSchema = z.object({
+  issueKey: IssueKeySchema.optional(),
+  questionId: QuestionIdSchema,
+  expectedVersion: z.number().int().min(1),
+  draftAnswer: z.string().trim().min(1, 'draftAnswer is required').max(8000)
+});
+
+export type UpdateDraftRowInput = z.infer<typeof UpdateDraftRowInputSchema>;
+
+export const ApproveRowInputSchema = z.object({
+  issueKey: IssueKeySchema.optional(),
+  questionId: QuestionIdSchema,
+  expectedVersion: z.number().int().min(1),
+  draftAnswer: z.string().trim().min(1).max(8000).optional(),
+  note: z.string().trim().max(512).optional()
+});
+
+export type ApproveRowInput = z.infer<typeof ApproveRowInputSchema>;
+
+export const BulkApproveRowsInputSchema = z.object({
+  issueKey: IssueKeySchema.optional(),
+  runId: z.string().uuid('Invalid runId format'),
+  items: z
+    .array(
+      z.object({
+        questionId: QuestionIdSchema,
+        expectedVersion: z.number().int().min(1)
+      })
+    )
+    .min(1)
+    .max(100),
+  note: z.string().trim().max(512).optional()
+});
+
+export type BulkApproveRowsInput = z.infer<typeof BulkApproveRowsInputSchema>;
+
+export const EscalateRowManualInputSchema = z.object({
+  issueKey: IssueKeySchema.optional(),
+  questionId: QuestionIdSchema,
+  reason: z.string().trim().min(1, 'Escalation reason is required').max(1000)
+});
+
+export type EscalateRowManualInput = z.infer<typeof EscalateRowManualInputSchema>;
+
+export const ResyncLoomAnswerInputSchema = z.object({
+  issueKey: IssueKeySchema.optional(),
+  questionId: QuestionIdSchema
+});
+
+export type ResyncLoomAnswerInput = z.infer<typeof ResyncLoomAnswerInputSchema>;
+
+export const RunDeterministicScanInputSchema = z.object({
+  issueKey: IssueKeySchema.optional(),
+  runId: z.string().uuid('Invalid runId format'),
+  projectKey: ProjectKeySchema.optional(),
+  maxRows: z.coerce.number().int().min(1).max(20).default(10)
+});
+
+export type RunDeterministicScanInput = z.infer<typeof RunDeterministicScanInputSchema>;
+
+export const ExportApprovedSpreadsheetInputSchema = z.object({
+  issueKey: IssueKeySchema.optional(),
+  runId: z.string().uuid('Invalid runId format'),
+  forceIncludeUnapproved: z.boolean().optional().default(false)
+});
+
+export type ExportApprovedSpreadsheetInput = z.infer<
+  typeof ExportApprovedSpreadsheetInputSchema
+>;
+
+export const GetAuditTrailInputSchema = z.object({
+  issueKey: IssueKeySchema.optional(),
+  runId: z.string().uuid('Invalid runId format'),
+  limit: z.coerce.number().int().min(1).max(100).default(50),
+  offset: z.coerce.number().int().min(0).default(0)
+});
+
+export type GetAuditTrailInput = z.infer<typeof GetAuditTrailInputSchema>;
+
 export type ProbeStatus = 'OK' | 'DEGRADED' | 'ERROR';
 
 export interface JiraProbeResult {

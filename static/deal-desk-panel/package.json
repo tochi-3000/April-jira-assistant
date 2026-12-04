@@ -9,6 +9,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@atlaskit/tokens": "^20.15.0",
     "@forge/bridge": "^7.4.0",
     "deal-desk-verifier": "file:../..",
     "react": "^18.3.1",
