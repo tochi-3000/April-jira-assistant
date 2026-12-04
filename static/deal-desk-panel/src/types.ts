@@ -92,7 +92,7 @@ export interface DiagnosticResponse {
   overallStatus: 'READY' | 'DEGRADED_FALLBACK' | 'ERROR';
   jira: { status: string; latencyMs: number; errorCode: string | null; detail: string };
   teamworkGraph: {
-    status: string;
+    status: 'GRAPH_ACTIVE' | 'GRAPH_EMPTY_OR_SCOPES_MISSING' | 'UNAVAILABLE';
     teamCount: number;
     latencyMs: number;
     errorCode: string | null;

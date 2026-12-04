@@ -548,6 +548,7 @@ export function App(): React.ReactElement {
           runs={workspace.runs}
           attachments={workspace.attachments}
           summary={workspace.summary}
+          diagnosticTwgStatus={diagnostics?.teamworkGraph.status ?? null}
           rovoPolling={rovoPolling}
           uploading={uploading}
           exporting={exporting}
@@ -650,8 +651,11 @@ export function App(): React.ReactElement {
               disabled={diagnosticsLoading}
               onClick={async () => {
                 setDiagnosticsLoading(true);
+                setErrorBanner(null);
                 try {
                   setDiagnostics(await invokeResolver<DiagnosticResponse>('runPhase0Diagnostics'));
+                } catch (err) {
+                  setErrorBanner(err instanceof Error ? err.message : 'Failed to run diagnostics.');
                 } finally {
                   setDiagnosticsLoading(false);
                 }
@@ -670,6 +674,16 @@ export function App(): React.ReactElement {
                 {diagnostics.forgeSql.status} ({diagnostics.forgeSql.latencyMs} ms)
               </div>
               <div style={{ opacity: 0.8 }}>{diagnostics.teamworkGraph.detail}</div>
+              {diagnostics.jira.status !== 'OK' && (
+                <div style={{ opacity: 0.85 }}>
+                  <strong>Jira detail:</strong> {diagnostics.jira.detail}
+                </div>
+              )}
+              {diagnostics.forgeSql.status !== 'OK' && (
+                <div style={{ opacity: 0.85 }}>
+                  <strong>SQL detail:</strong> {diagnostics.forgeSql.detail}
+                </div>
+              )}
             </div>
           ) : (
             <div>Running platform probes...</div>

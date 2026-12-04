@@ -117,19 +117,60 @@ function getAffectedRows(rows: UpdateQueryResponse | undefined): number {
   return Number(rows?.affectedRows ?? 0);
 }
 
+function extractDuplicateDebugCandidate(obj: Record<string, unknown>): unknown {
+  const ctx = obj.context;
+  if (ctx && typeof ctx === 'object') {
+    return (ctx as Record<string, unknown>).debug;
+  }
+  return undefined;
+}
+
+function isDuplicateRecord(candidate: unknown): boolean {
+  if (!candidate || typeof candidate !== 'object') {
+    return false;
+  }
+  const errObj = candidate as {
+    code?: unknown;
+    errno?: unknown;
+    message?: unknown;
+    sqlMessage?: unknown;
+  };
+  const code = typeof errObj.code === 'string' ? errObj.code : '';
+  const errno =
+    typeof errObj.errno === 'number'
+      ? errObj.errno
+      : typeof errObj.errno === 'string' && errObj.errno.trim() !== ''
+        ? Number(errObj.errno)
+        : NaN;
+  const textParts = [errObj.message, errObj.sqlMessage].filter(
+    (part): part is string => typeof part === 'string' && part.length > 0
+  );
+
+  if (code === 'ER_DUP_ENTRY' || errno === 1062) {
+    return true;
+  }
+
+  return textParts.some(
+    (text) =>
+      /duplicate entry/i.test(text) ||
+      /\b1062\b/.test(text) ||
+      /uq_rfp_runs_idempotency/i.test(text)
+  );
+}
+
 function isDuplicateEntryError(error: unknown): boolean {
   if (!error || typeof error !== 'object') {
     return false;
   }
-  const errObj = error as { code?: unknown; message?: unknown };
-  const message = typeof errObj.message === 'string' ? errObj.message : '';
-  const code = typeof errObj.code === 'string' ? errObj.code : '';
-  return (
-    code === 'ER_DUP_ENTRY' ||
-    /duplicate entry/i.test(message) ||
-    /1062/.test(message) ||
-    /uq_rfp_runs_idempotency/i.test(message)
-  );
+  const root = error as Record<string, unknown>;
+  const candidates: unknown[] = [root, extractDuplicateDebugCandidate(root)];
+
+  if (root.cause && typeof root.cause === 'object') {
+    const cause = root.cause as Record<string, unknown>;
+    candidates.push(cause, extractDuplicateDebugCandidate(cause));
+  }
+
+  return candidates.some(isDuplicateRecord);
 }
 
 export function normalizePagination(input?: PaginationInput): {
@@ -150,6 +191,26 @@ export function normalizePagination(input?: PaginationInput): {
       : 0;
 
   return { limit, offset };
+}
+
+/**
+ * Formats a Forge SQL LIMIT/OFFSET clause using strictly validated safe integers.
+ * Forge SQL (TiDB gateway) rejects prepared `?` placeholders in LIMIT and OFFSET.
+ */
+export function formatLimitOffsetClause(limit: number, offset: number): string {
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_PAGE_LIMIT + 1) {
+    throw new RepositoryError(
+      'INVALID_INPUT',
+      `Invalid pagination limit (${String(limit)}): expected safe integer between 1 and ${MAX_PAGE_LIMIT + 1}.`
+    );
+  }
+  if (!Number.isSafeInteger(offset) || offset < 0) {
+    throw new RepositoryError(
+      'INVALID_INPUT',
+      `Invalid pagination offset (${String(offset)}): expected non-negative safe integer.`
+    );
+  }
+  return `LIMIT ${limit} OFFSET ${offset}`;
 }
 
 function mapRunRow(row: RfpRunRecord): RfpRunRecord {
@@ -307,7 +368,24 @@ export class RfpRepository {
       durationMs,
       error
     });
-    const message = error instanceof Error ? error.message : 'Unexpected database error.';
+    const baseMessage = error instanceof Error ? error.message : 'Unexpected database error.';
+    let sqlMessage: string | null = null;
+    if (error && typeof error === 'object') {
+      const ctx = (error as { context?: unknown }).context;
+      if (ctx && typeof ctx === 'object') {
+        const debug = (ctx as { debug?: unknown }).debug;
+        if (debug && typeof debug === 'object') {
+          const rawSqlMessage = (debug as { sqlMessage?: unknown }).sqlMessage;
+          if (typeof rawSqlMessage === 'string' && rawSqlMessage.trim()) {
+            sqlMessage = rawSqlMessage.trim().slice(0, 240);
+          }
+        }
+      }
+    }
+    const message =
+      sqlMessage && !baseMessage.includes(sqlMessage)
+        ? `${baseMessage} (${sqlMessage})`
+        : baseMessage;
     throw new RepositoryError('DB_ERROR', message, error);
   }
 
@@ -429,6 +507,8 @@ export class RfpRepository {
     const normalizedIssueKey = assertNonEmptyString(issueKey, 'issueKey');
     const { limit, offset } = normalizePagination(pagination);
 
+    const limitOffsetClause = formatLimitOffsetClause(limit + 1, offset);
+
     try {
       const result = await this.db
         .prepare<RfpRunRecord>(
@@ -438,9 +518,9 @@ export class RfpRepository {
            FROM rfp_runs
            WHERE issue_key = ?
            ORDER BY created_at DESC
-           LIMIT ? OFFSET ?`
+           ${limitOffsetClause}`
         )
-        .bindParams(normalizedIssueKey, limit + 1, offset)
+        .bindParams(normalizedIssueKey)
         .execute();
 
       return paginateSlice(result.rows.map(mapRunRow), limit, offset);
@@ -599,6 +679,7 @@ export class RfpRepository {
     const startedAt = Date.now();
     const normalizedRunId = assertNonEmptyString(runId, 'runId');
     const { limit, offset } = normalizePagination(options);
+    const limitOffsetClause = formatLimitOffsetClause(limit + 1, offset);
 
     try {
       const result = options?.status
@@ -611,9 +692,9 @@ export class RfpRepository {
                FROM rfp_questions
                WHERE run_id = ? AND status = ?
                ORDER BY row_index ASC
-               LIMIT ? OFFSET ?`
+               ${limitOffsetClause}`
             )
-            .bindParams(normalizedRunId, options.status, limit + 1, offset)
+            .bindParams(normalizedRunId, options.status)
             .execute()
         : await this.db
             .prepare<RfpQuestionRecord>(
@@ -624,9 +705,9 @@ export class RfpRepository {
                FROM rfp_questions
                WHERE run_id = ?
                ORDER BY row_index ASC
-               LIMIT ? OFFSET ?`
+               ${limitOffsetClause}`
             )
-            .bindParams(normalizedRunId, limit + 1, offset)
+            .bindParams(normalizedRunId)
             .execute();
 
       return paginateSlice(result.rows.map(mapQuestionRow), limit, offset);
@@ -1005,6 +1086,7 @@ export class RfpRepository {
     const startedAt = Date.now();
     const normalizedQuestionId = assertNonEmptyString(questionId, 'questionId');
     const { limit, offset } = normalizePagination(pagination);
+    const limitOffsetClause = formatLimitOffsetClause(limit + 1, offset);
 
     try {
       const result = await this.db
@@ -1014,9 +1096,9 @@ export class RfpRepository {
            FROM rfp_citations
            WHERE question_id = ?
            ORDER BY created_at ASC
-           LIMIT ? OFFSET ?`
+           ${limitOffsetClause}`
         )
-        .bindParams(normalizedQuestionId, limit + 1, offset)
+        .bindParams(normalizedQuestionId)
         .execute();
 
       return paginateSlice(result.rows.map(mapCitationRow), limit, offset);
@@ -1034,6 +1116,7 @@ export class RfpRepository {
     const startedAt = Date.now();
     const normalizedRunId = assertNonEmptyString(runId, 'runId');
     const { limit, offset } = normalizePagination(pagination);
+    const limitOffsetClause = formatLimitOffsetClause(limit + 1, offset);
 
     try {
       const result = await this.db
@@ -1043,9 +1126,9 @@ export class RfpRepository {
            FROM rfp_citations
            WHERE run_id = ?
            ORDER BY created_at ASC
-           LIMIT ? OFFSET ?`
+           ${limitOffsetClause}`
         )
-        .bindParams(normalizedRunId, limit + 1, offset)
+        .bindParams(normalizedRunId)
         .execute();
 
       return paginateSlice(result.rows.map(mapCitationRow), limit, offset);
@@ -1063,6 +1146,7 @@ export class RfpRepository {
     const startedAt = Date.now();
     const normalizedRunId = assertNonEmptyString(runId, 'runId');
     const { limit, offset } = normalizePagination(pagination);
+    const limitOffsetClause = formatLimitOffsetClause(limit + 1, offset);
 
     try {
       const result = await this.db
@@ -1072,9 +1156,9 @@ export class RfpRepository {
            FROM approval_audit_log
            WHERE run_id = ?
            ORDER BY created_at ASC
-           LIMIT ? OFFSET ?`
+           ${limitOffsetClause}`
         )
-        .bindParams(normalizedRunId, limit + 1, offset)
+        .bindParams(normalizedRunId)
         .execute();
 
       return paginateSlice(result.rows.map(mapAuditLogRow), limit, offset);
@@ -1301,6 +1385,7 @@ export class RfpRepository {
     }
 
     const { limit, offset } = normalizePagination(filter);
+    const limitOffsetClause = formatLimitOffsetClause(limit + 1, offset);
 
     try {
       let result;
@@ -1326,9 +1411,9 @@ export class RfpRepository {
                  )
                )
              ORDER BY q.conflict_flag DESC, r.issue_key ASC, q.row_index ASC
-             LIMIT ? OFFSET ?`
+             ${limitOffsetClause}`
           )
-          .bindParams(epicKey, ariPattern, urlPattern, limit + 1, offset)
+          .bindParams(epicKey, ariPattern, urlPattern)
           .execute();
       } else {
         const escapedProject = escapeLikePattern(projectKey!);
@@ -1352,9 +1437,9 @@ export class RfpRepository {
                  )
                )
              ORDER BY q.conflict_flag DESC, r.issue_key ASC, q.row_index ASC
-             LIMIT ? OFFSET ?`
+             ${limitOffsetClause}`
           )
-          .bindParams(blockingPattern, urlPattern, limit + 1, offset)
+          .bindParams(blockingPattern, urlPattern)
           .execute();
       }
 

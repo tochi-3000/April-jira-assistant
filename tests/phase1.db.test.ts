@@ -1,6 +1,6 @@
-import { describe, expect, it, beforeEach } from 'vitest';
+import { describe, expect, it, beforeEach, vi } from 'vitest';
 import { AsyncEvent, InvocationError, InvocationErrorCode } from '@forge/events';
-import { formatLogLine, sanitizeLogContext } from '../src/config/logger';
+import { formatLogLine, logger, sanitizeLogContext } from '../src/config/logger';
 import {
   handleLifecycleMigrationTrigger,
   handleSchemaMigrationConsumer,
@@ -15,7 +15,12 @@ import {
   runSchemaMigrations,
   SCHEMA_MIGRATIONS
 } from '../src/db/migrations';
-import { normalizePagination, RfpRepository, toMySqlUtcTimestamp } from '../src/db/rfpRepository';
+import {
+  formatLimitOffsetClause,
+  normalizePagination,
+  RfpRepository,
+  toMySqlUtcTimestamp
+} from '../src/db/rfpRepository';
 import {
   ApprovalAuditLogRecord,
   DealCommitmentRecord,
@@ -132,8 +137,36 @@ class InMemoryForgeSqlExecutor implements SqlExecutor {
     return statement;
   }
 
+  private parseLimitOffset(normalized: string): { limit: number; offset: number } {
+    const match = /\bLIMIT\s+(\d+)\s+OFFSET\s+(\d+)\s*$/i.exec(normalized);
+    if (!match?.[1] || !match?.[2]) {
+      throw new Error(`Missing literal LIMIT/OFFSET clause in paginated query: ${normalized}`);
+    }
+    return {
+      limit: Number.parseInt(match[1], 10),
+      offset: Number.parseInt(match[2], 10)
+    };
+  }
+
   private async executePrepared<T>(query: string, params: unknown[]): Promise<Result<T>> {
     const normalized = query.replace(/\s+/g, ' ').trim();
+
+    if (/\b(LIMIT|OFFSET)\s+\?/i.test(normalized)) {
+      const err = new Error('Unknown SQL execution error') as Error & {
+        code?: string;
+        context?: { debug?: Record<string, unknown>; queryType?: string };
+      };
+      err.code = 'SQL_EXECUTION_ERROR';
+      err.context = {
+        queryType: 'select',
+        debug: {
+          code: 'ER_PARSE_ERROR',
+          errno: 1064,
+          sqlMessage: 'Forge SQL does not support parameter placeholders in LIMIT or OFFSET'
+        }
+      };
+      throw err;
+    }
 
     if (/^INSERT INTO __migrations \(name\) VALUES \(\?\)/i.test(normalized)) {
       const name = String(params[0]);
@@ -211,7 +244,8 @@ class InMemoryForgeSqlExecutor implements SqlExecutor {
     }
 
     if (/^SELECT .+ FROM rfp_runs WHERE issue_key = \?/i.test(normalized)) {
-      const [issueKey, limit, offset] = params as [string, number, number];
+      const issueKey = String(params[0]);
+      const { limit, offset } = this.parseLimitOffset(normalized);
       const matches = [...this.runs.values()]
         .filter((r) => r.issue_key === issueKey)
         .sort((a, b) => b.created_at.localeCompare(a.created_at))
@@ -310,12 +344,8 @@ class InMemoryForgeSqlExecutor implements SqlExecutor {
     }
 
     if (/^SELECT .+ FROM rfp_questions WHERE run_id = \? AND status = \?/i.test(normalized)) {
-      const [runId, status, limit, offset] = params as [
-        string,
-        RfpQuestionRecord['status'],
-        number,
-        number
-      ];
+      const [runId, status] = params as [string, RfpQuestionRecord['status']];
+      const { limit, offset } = this.parseLimitOffset(normalized);
       const matches = [...this.questions.values()]
         .filter((q) => q.run_id === runId && q.status === status)
         .sort((a, b) => a.row_index - b.row_index)
@@ -324,7 +354,8 @@ class InMemoryForgeSqlExecutor implements SqlExecutor {
     }
 
     if (/^SELECT .+ FROM rfp_questions WHERE run_id = \?/i.test(normalized)) {
-      const [runId, limit, offset] = params as [string, number, number];
+      const runId = String(params[0]);
+      const { limit, offset } = this.parseLimitOffset(normalized);
       const matches = [...this.questions.values()]
         .filter((q) => q.run_id === runId)
         .sort((a, b) => a.row_index - b.row_index)
@@ -502,7 +533,8 @@ class InMemoryForgeSqlExecutor implements SqlExecutor {
     }
 
     if (/^SELECT .+ FROM rfp_citations WHERE run_id = \?/i.test(normalized)) {
-      const [runId, limit, offset] = params as [string, number, number];
+      const runId = String(params[0]);
+      const { limit, offset } = this.parseLimitOffset(normalized);
       const matches = [...this.citations.values()]
         .filter((c) => c.run_id === runId)
         .sort((a, b) => a.created_at.localeCompare(b.created_at))
@@ -585,16 +617,11 @@ class InMemoryForgeSqlExecutor implements SqlExecutor {
     if (/^SELECT r\.id AS run_id, r\.issue_key, q\.id AS question_id/i.test(normalized)) {
       const activeStatuses = new Set(['READY', 'DRAFTING', 'APPROVED']);
       const isEpicQuery = /q\.blocking_item_key = \?/i.test(normalized);
+      const { limit, offset } = this.parseLimitOffset(normalized);
       const matches: DealCommitmentRecord[] = [];
 
       if (isEpicQuery) {
-        const [epicKey, , , limit, offset] = params as [
-          string,
-          string,
-          string,
-          number,
-          number
-        ];
+        const [epicKey] = params as [string, string, string];
         for (const q of this.questions.values()) {
           const run = this.runs.get(q.run_id);
           if (!run || !activeStatuses.has(run.status)) continue;
@@ -631,7 +658,7 @@ class InMemoryForgeSqlExecutor implements SqlExecutor {
         return { rows: matches.slice(offset, offset + limit) as unknown as Result<T>['rows'] };
       }
 
-      const [blockingPattern, , limit, offset] = params as [string, string, number, number];
+      const [blockingPattern] = params as [string, string];
       const projectPrefix = blockingPattern.replace(/\\([%_\\])/g, '$1').replace(/%$/, '');
       for (const q of this.questions.values()) {
         const run = this.runs.get(q.run_id);
@@ -680,7 +707,8 @@ class InMemoryForgeSqlExecutor implements SqlExecutor {
     }
 
     if (/^SELECT .+ FROM rfp_citations WHERE question_id = \?/i.test(normalized)) {
-      const [questionId, limit, offset] = params as [string, number, number];
+      const questionId = String(params[0]);
+      const { limit, offset } = this.parseLimitOffset(normalized);
       const matches = [...this.citations.values()]
         .filter((c) => c.question_id === questionId)
         .sort((a, b) => a.created_at.localeCompare(b.created_at))
@@ -716,7 +744,8 @@ class InMemoryForgeSqlExecutor implements SqlExecutor {
     }
 
     if (/^SELECT .+ FROM approval_audit_log WHERE run_id = \?/i.test(normalized)) {
-      const [runId, limit, offset] = params as [string, number, number];
+      const runId = String(params[0]);
+      const { limit, offset } = this.parseLimitOffset(normalized);
       const matches = [...this.auditLogs.values()]
         .filter((a) => a.run_id === runId)
         .sort((a, b) => a.created_at.localeCompare(b.created_at))
@@ -1309,6 +1338,83 @@ describe('Phase 1: Parameterized Binding, Optimistic Locking & Cascade Delete', 
     expect(page3.items.map((q) => q.row_index)).toEqual([5]);
     expect(page3.hasMore).toBe(false);
   });
+
+  it('validates literal LIMIT/OFFSET clauses and rejects parameterized LIMIT ? OFFSET ?', async () => {
+    expect(formatLimitOffsetClause(1, 0)).toBe('LIMIT 1 OFFSET 0');
+    expect(formatLimitOffsetClause(MAX_PAGE_LIMIT + 1, 25)).toBe(
+      `LIMIT ${MAX_PAGE_LIMIT + 1} OFFSET 25`
+    );
+
+    const invalidPairs: Array<[number, number]> = [
+      [0, 0],
+      [-1, 0],
+      [1.5, 0],
+      [Number.NaN, 0],
+      [Number.POSITIVE_INFINITY, 0],
+      [MAX_PAGE_LIMIT + 2, 0],
+      [10, -1],
+      [10, 2.5],
+      [10, Number.NaN]
+    ];
+    for (const [lim, off] of invalidPairs) {
+      expect(() => formatLimitOffsetClause(lim, off)).toThrow(RepositoryError);
+    }
+
+    const probeDb = new InMemoryForgeSqlExecutor();
+    await expect(
+      probeDb.prepare('SELECT id FROM rfp_runs WHERE issue_key = ? LIMIT ? OFFSET ?').bindParams('DEAL-1', 10, 0).execute()
+    ).rejects.toMatchObject({ code: 'SQL_EXECUTION_ERROR' });
+
+    const db = new InMemoryForgeSqlExecutor();
+    const repo = new RfpRepository(db);
+    await repo.listRunsByIssueKey('DEAL-401', { limit: 10, offset: 0 });
+    expect(
+      db.recorded.some((q) => /\b(LIMIT|OFFSET)\s+\?/i.test(q.query))
+    ).toBe(false);
+    expect(
+      db.recorded.some((q) => /\bLIMIT\s+11\s+OFFSET\s+0\b/i.test(q.query))
+    ).toBe(true);
+  });
+
+  it('maps ForgeSQLAPIError nested duplicate-entry context.debug errors to DUPLICATE_IDEMPOTENCY_KEY', async () => {
+    const fakeExecutor: SqlExecutor = {
+      executeDDL: async () => ({ rows: [] as never }),
+      prepare: () => ({
+        bindParams() {
+          return this;
+        },
+        execute: async () => {
+          const err = new Error('Unknown SQL execution error') as Error & {
+            code: string;
+            context: { debug: Record<string, unknown>; queryType: string };
+          };
+          err.code = 'SQL_EXECUTION_ERROR';
+          err.context = {
+            queryType: 'insert',
+            debug: {
+              code: 'ER_DUP_ENTRY',
+              errno: 1062,
+              sqlState: '23000',
+              sqlMessage: "Duplicate entry 'DEAL-9:att-1' for key 'uq_rfp_runs_idempotency'"
+            }
+          };
+          throw err;
+        }
+      })
+    };
+
+    const repo = new RfpRepository(fakeExecutor);
+    await expect(
+      repo.createRun({
+        issueKey: 'DEAL-9',
+        idempotencyKey: 'DEAL-9:att-1',
+        fileName: 'rfp.csv',
+        createdBy: 'acct-1'
+      })
+    ).rejects.toMatchObject({
+      code: 'DUPLICATE_IDEMPOTENCY_KEY'
+    });
+  });
 });
 
 describe('Phase 1: Structured Logger PII Redaction & Byte Ceiling', () => {
@@ -1328,6 +1434,82 @@ describe('Phase 1: Structured Logger PII Redaction & Byte Ceiling', () => {
     expect(sanitized.note).toBe('Contact [redacted-email] for SOC 2 report');
     expect(sanitized.issueKey).toBe('DEAL-9');
     expect(sanitized.runId).toBe('run-9');
+  });
+
+  it('extracts ForgeSQLAPIError code, responseDetails, sqlDebug, and nested cause safely', () => {
+    const sqlCause = new Error('Unknown SQL execution error') as Error & {
+      code: string;
+      responseDetails: { status: number; statusText: string; traceId: string | null };
+      context: { queryType: string; debug: Record<string, unknown> };
+    };
+    sqlCause.name = 'ForgeSQLAPIError';
+    sqlCause.code = 'SQL_EXECUTION_ERROR';
+    sqlCause.responseDetails = { status: 400, statusText: 'Bad Request', traceId: null };
+    sqlCause.context = {
+      queryType: 'select',
+      debug: {
+        code: 'ER_PARSE_ERROR',
+        errno: 1064,
+        sqlState: '42000',
+        sqlMessage: 'Syntax error near buyer@acme.com'
+      }
+    };
+
+    const wrapped = new RepositoryError('DB_ERROR', 'Unknown SQL execution error', sqlCause);
+    const sanitized = sanitizeLogContext({ error: wrapped, plain: new Error('Query failed') });
+
+    expect(sanitized.plain).toEqual({
+      name: 'Error',
+      message: 'Query failed'
+    });
+
+    expect(sanitized.error).toEqual({
+      name: 'RepositoryError',
+      message: 'Unknown SQL execution error',
+      code: 'DB_ERROR',
+      cause: {
+        name: 'ForgeSQLAPIError',
+        message: 'Unknown SQL execution error',
+        code: 'SQL_EXECUTION_ERROR',
+        responseDetails: {
+          status: 400,
+          statusText: 'Bad Request',
+          traceId: null
+        },
+        sqlDebug: {
+          queryType: 'select',
+          code: 'ER_PARSE_ERROR',
+          errno: 1064,
+          sqlState: '42000',
+          sqlMessage: 'Syntax error near [redacted-email]'
+        }
+      }
+    });
+  });
+
+  it('routes structured JSON logs via console methods for Forge log capture', () => {
+    const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    try {
+      logger.info('probe_info', { issueKey: 'DEAL-1' });
+      logger.warn('probe_warn', { issueKey: 'DEAL-1' });
+      logger.error('probe_error', { issueKey: 'DEAL-1', errorCode: 'DB_ERROR' });
+
+      expect(infoSpy).toHaveBeenCalledTimes(1);
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(errorSpy).toHaveBeenCalledTimes(1);
+
+      const parsedError = JSON.parse(String(errorSpy.mock.calls[0]?.[0])) as Record<string, unknown>;
+      expect(parsedError.level).toBe('error');
+      expect(parsedError.event).toBe('probe_error');
+      expect(parsedError.errorCode).toBe('DB_ERROR');
+    } finally {
+      infoSpy.mockRestore();
+      warnSpy.mockRestore();
+      errorSpy.mockRestore();
+    }
   });
 
   it('caps single-line JSON output at 4096 bytes while preserving key telemetry fields', () => {

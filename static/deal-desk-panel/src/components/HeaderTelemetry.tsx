@@ -14,6 +14,7 @@ interface HeaderTelemetryProps {
   runs: RfpRunView[];
   attachments: JiraAttachmentSummary[];
   summary: WorkspaceSummaryCounters;
+  diagnosticTwgStatus?: 'GRAPH_ACTIVE' | 'GRAPH_EMPTY_OR_SCOPES_MISSING' | 'UNAVAILABLE' | null;
   rovoPolling: boolean;
   uploading: boolean;
   exporting: boolean;
@@ -53,7 +54,19 @@ function LoomIcon() {
   );
 }
 
-function TwgHealthBadge({ health }: { health: TwgHealthStatus }) {
+type DisplayHealthStatus = TwgHealthStatus | 'NOT_SCANNED';
+
+function TwgHealthBadge({ health }: { health: DisplayHealthStatus }) {
+  if (health === 'NOT_SCANNED') {
+    return (
+      <span
+        className="dd-health-badge dd-health-neutral"
+        title="Teamwork Graph has not been probed on this issue yet. Upload and scan an RFP or click Diagnostics to test live graph connectivity."
+      >
+        <span>Ready · Not Scanned</span>
+      </span>
+    );
+  }
   if (health === 'GRAPH_ACTIVE') {
     return (
       <span
@@ -96,6 +109,7 @@ export function HeaderTelemetry({
   runs,
   attachments,
   summary,
+  diagnosticTwgStatus,
   rovoPolling,
   uploading,
   exporting,
@@ -113,7 +127,27 @@ export function HeaderTelemetry({
   const [selectedAttachmentId, setSelectedAttachmentId] = useState<string>('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const effectiveHealth: TwgHealthStatus = activeRun?.twg_health ?? 'FALLBACK_MODE';
+  const hasRunBeenScanned = Boolean(
+    activeRun &&
+      (activeRun.status === 'DRAFTING' ||
+        activeRun.status === 'APPROVED' ||
+        activeRun.twg_health !== 'FALLBACK_MODE' ||
+        summary.drafted > 0 ||
+        summary.escalated > 0 ||
+        summary.approved > 0)
+  );
+
+  let effectiveHealth: DisplayHealthStatus = 'NOT_SCANNED';
+  if (hasRunBeenScanned && activeRun) {
+    effectiveHealth = activeRun.twg_health;
+  } else if (diagnosticTwgStatus === 'GRAPH_ACTIVE') {
+    effectiveHealth = 'GRAPH_ACTIVE';
+  } else if (
+    diagnosticTwgStatus === 'GRAPH_EMPTY_OR_SCOPES_MISSING' ||
+    diagnosticTwgStatus === 'UNAVAILABLE'
+  ) {
+    effectiveHealth = 'FALLBACK_MODE';
+  }
   const isParsing = activeRun?.status === 'PARSING';
   const canDraft = Boolean(activeRun && !isParsing && summary.pending > 0);
   const canExport = Boolean(activeRun && !isParsing && summary.total > 0 && !exporting);

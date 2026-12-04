@@ -134,6 +134,12 @@ body {
   border-color: var(--ds-border-warning, #ffe380);
 }
 
+.dd-health-neutral {
+  background-color: var(--ds-background-neutral, #f4f5f7);
+  color: var(--ds-text-subtle, #42526e);
+  border-color: var(--ds-border, #dfe1e6);
+}
+
 .dd-counters {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(96px, 1fr));
