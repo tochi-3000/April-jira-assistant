@@ -9,6 +9,7 @@ import {
   ContextQueryInput,
   escapeQueryLiteral,
   extractSearchKeywords,
+  mergeConfluenceDocs,
   RoadmapContextItem
 } from './types';
 
@@ -140,7 +141,13 @@ function cleanConfluenceExcerpt(raw: string | undefined): string {
     .trim();
 }
 
-function buildSafeJql(keywords: string[], projectKey: string | null): string {
+const VALID_ISSUE_KEY_RE = /^[A-Z][A-Z0-9_]{1,15}-\d+$/;
+
+function buildSafeJql(
+  keywords: string[],
+  projectKey: string | null,
+  excludeIssueKey?: string | null
+): string {
   const safeTerms = keywords
     .map((kw) => escapeQueryLiteral(kw))
     .filter((kw) => kw.length > 0)
@@ -149,6 +156,10 @@ function buildSafeJql(keywords: string[], projectKey: string | null): string {
   const clauses: string[] = ['(issuetype = Epic OR issuetype = Story OR issuetype = Task)'];
   if (projectKey && VALID_PROJECT_KEY_RE.test(projectKey)) {
     clauses.push(`project = "${escapeQueryLiteral(projectKey)}"`);
+  }
+  const normalizedExclude = excludeIssueKey?.trim().toUpperCase() ?? '';
+  if (normalizedExclude && VALID_ISSUE_KEY_RE.test(normalizedExclude)) {
+    clauses.push(`key != "${escapeQueryLiteral(normalizedExclude)}"`);
   }
   if (safeTerms.length > 0) {
     clauses.push(`(${safeTerms.join(' OR ')})`);
@@ -210,7 +221,7 @@ export class RestFallbackProvider implements ContextProvider {
     const componentProjectKey =
       inferredProjectKey ?? input.issueKey.split('-')[0] ?? null;
 
-    const jql = buildSafeJql(keywords, inferredProjectKey);
+    const jql = buildSafeJql(keywords, inferredProjectKey, input.issueKey);
     const cql = buildSafeCql(keywords, input.approvedSpaces);
 
     const jiraSearchPromise = this.requestJira(route`/rest/api/3/search/jql`, {
@@ -261,6 +272,9 @@ export class RestFallbackProvider implements ContextProvider {
         const data = (await jiraRes.value.json()) as RawJiraSearchJqlResponse;
         for (const issue of data.issues ?? []) {
           if (!issue.key || !issue.fields?.summary) {
+            continue;
+          }
+          if (issue.key.trim().toUpperCase() === input.issueKey.trim().toUpperCase()) {
             continue;
           }
           const origin = deriveJiraOrigin(issue.self);
@@ -361,11 +375,16 @@ export class RestFallbackProvider implements ContextProvider {
       );
     }
 
+    const uniqueConfluenceDocs = mergeConfluenceDocs(confluenceDocs).slice(
+      0,
+      maxPerSource
+    );
+
     const durationMs = Date.now() - startedAt;
     logger.info('rest_fallback_context_completed', {
       issueKey: input.issueKey,
       roadmapCount: roadmapItems.length,
-      confluenceCount: confluenceDocs.length,
+      confluenceCount: uniqueConfluenceDocs.length,
       smeCount: candidateSmes.length,
       durationMs
     });
@@ -373,7 +392,7 @@ export class RestFallbackProvider implements ContextProvider {
     return {
       issueKey: input.issueKey,
       keywords,
-      confluenceDocs: confluenceDocs.slice(0, maxPerSource),
+      confluenceDocs: uniqueConfluenceDocs,
       loomTranscripts: [],
       roadmapItems: roadmapItems.slice(0, maxPerSource),
       candidateSmes,

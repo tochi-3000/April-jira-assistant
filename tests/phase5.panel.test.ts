@@ -845,4 +845,87 @@ describe('Phase 5: Loom Re-Sync Loop, Deterministic Fallback Scan & Sanitized CS
     expect(decodedCsv).toContain("'@SUM(A1:A5) Approved with ENG-42 caveat.");
     expect(uploadedBodies[0]).toContain("'@SUM(A1:A5)");
   });
+
+  it('cites blocking roadmap epic even when Confluence docs exist and deduplicates Confluence citations', async () => {
+    const repo = new InMemoryPhase5Repo();
+    const run = repo.seedRun({ id: 'run-block', issue_key: 'DEAL-30', status: 'READY', total_rows: 1 });
+    repo.seedQuestion({
+      id: 'q-block-1',
+      run_id: run.id,
+      row_index: 1,
+      category: 'Identity & Access',
+      question_text: 'Do you support Enterprise SAML 2.0 SSO?',
+      requested_date: '2026-12-31',
+      status: 'PENDING'
+    });
+
+    const requestJiraAsUser = async () =>
+      makeMockApiResponse(200, { key: 'DEAL-30', fields: { summary: 'Deal 30', project: { key: 'DEAL' } } });
+
+    const provider: ContextProvider = {
+      getContext: async () => ({
+        issueKey: 'DEAL-30',
+        keywords: ['Enterprise', 'SAML', 'SSO'],
+        confluenceDocs: [
+          {
+            ari: 'ari:cloud:confluence::page/555',
+            url: 'https://tochi-3000.atlassian.net/wiki/spaces/SEC/pages/555',
+            title: 'Security & Architecture FAQ',
+            excerpt: '',
+            lastUpdatedAt: null,
+            owner: null
+          },
+          {
+            ari: 'ari:cloud:confluence:c1:page/555',
+            url: 'https://tochi-3000.atlassian.net/wiki/spaces/SEC/pages/555',
+            title: 'Security & Architecture FAQ',
+            excerpt: 'SSO roadmap tracked in TO-1.',
+            lastUpdatedAt: new Date().toISOString(),
+            owner: 'Morgan Security'
+          }
+        ],
+        loomTranscripts: [],
+        roadmapItems: [
+          {
+            ari: 'ari:cloud:jira:c1:issue/2001',
+            key: 'TO-1',
+            url: 'https://tochi-3000.atlassian.net/browse/TO-1',
+            summary: 'Enterprise SSO v2',
+            status: 'To Do',
+            dueDate: '2027-03-31',
+            sprintEndDate: null,
+            goalTargetDate: null,
+            assigneeAccountId: null,
+            assigneeDisplayName: null
+          }
+        ],
+        candidateSmes: [],
+        providerHealth: 'FALLBACK_MODE',
+        diagnostics: {
+          twgAttempted: true,
+          twgSilentOmissionDetected: true,
+          fallbackUsed: true,
+          latencyMs: 12,
+          warnings: []
+        }
+      })
+    };
+
+    const res = await runDeterministicFallbackScan(
+      { issueKey: 'DEAL-30', runId: run.id, maxRows: 10, accountId: 'acct-sales' },
+      { repo, contextProvider: provider, requestJiraAsUser, ensureSchemaReady: async () => [] }
+    );
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.conflictsFound).toBe(1);
+
+    const citations = [...repo.citations.values()].filter((c) => c.question_id === 'q-block-1');
+    const confluenceCitations = citations.filter((c) => c.source_type === 'CONFLUENCE');
+    const jiraCitations = citations.filter((c) => c.source_type === 'JIRA');
+    expect(confluenceCitations).toHaveLength(1);
+    expect(confluenceCitations[0]?.excerpt).toBe('SSO roadmap tracked in TO-1.');
+    expect(jiraCitations).toHaveLength(1);
+    expect(jiraCitations[0]?.title).toContain('TO-1');
+    expect(jiraCitations[0]?.source_url).toBe('https://tochi-3000.atlassian.net/browse/TO-1');
+  });
 });

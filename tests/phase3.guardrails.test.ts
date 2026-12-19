@@ -10,6 +10,7 @@ import {
 import { ResilientContextProvider } from '../src/providers/resilientContextProvider';
 import { RestFallbackProvider } from '../src/providers/restFallbackProvider';
 import {
+  OBJECTS_BY_ARIS_QUERY,
   OP_CONFLUENCE_PAGE_OWNERS,
   OP_OBJECTS_BY_ARIS,
   OP_USER_CONTENT,
@@ -22,7 +23,8 @@ import {
   escapeQueryLiteral,
   extractAccountIdFromUserAri,
   extractSearchKeywords,
-  formatTimestampedLoomUrl
+  formatTimestampedLoomUrl,
+  mergeConfluenceDocs
 } from '../src/providers/types';
 
 function makeMockApiResponse(status: number, body: unknown): APIResponse {
@@ -934,5 +936,151 @@ describe('Phase 3: Resilient Context Provider (TWG + Silent-Omission Fallback + 
     expect(bundle.confluenceDocs).toEqual([]);
     expect(bundle.diagnostics.warnings.some((w) => w.includes('403'))).toBe(true);
     expect(bundle.diagnostics.warnings.some((w) => w.includes('500'))).toBe(true);
+  });
+
+  it('aliases LoomVideo/AtlassianGoal name fields, excludes self issueKey, and deduplicates Confluence docs', async () => {
+    expect(OBJECTS_BY_ARIS_QUERY).toContain('loomName: name');
+    expect(OBJECTS_BY_ARIS_QUERY).toContain('goalName: name');
+    expect(OBJECTS_BY_ARIS_QUERY).toContain('loomUrl: url');
+    expect(OBJECTS_BY_ARIS_QUERY).toContain('goalUrl: url');
+    expect(OBJECTS_BY_ARIS_QUERY).not.toMatch(/^ {10}name\s*$/m);
+    expect(OBJECTS_BY_ARIS_QUERY).not.toMatch(/^ {10}url\s*$/m);
+
+    // mergeConfluenceDocs collapses cloudId-bearing and cloudId-less ARIs and retains richer metadata
+    const merged = mergeConfluenceDocs([
+      {
+        ari: 'ari:cloud:confluence:cloud-1:page/555',
+        url: 'https://tochi-3000.atlassian.net/wiki/spaces/SEC/pages/555',
+        title: 'Security & Architecture FAQ',
+        excerpt: '',
+        lastUpdatedAt: '2026-11-01T00:00:00Z',
+        owner: null
+      },
+      {
+        ari: 'ari:cloud:confluence::page/555',
+        url: 'https://tochi-3000.atlassian.net/wiki/spaces/SEC/pages/555?src=search',
+        title: 'Security & Architecture FAQ',
+        excerpt: 'SOC 2 Type II and ISO 27001 active.',
+        lastUpdatedAt: null,
+        owner: 'Morgan Security'
+      }
+    ]);
+    expect(merged).toHaveLength(1);
+    expect(merged[0]?.ari).toBe('ari:cloud:confluence:cloud-1:page/555');
+    expect(merged[0]?.excerpt).toBe('SOC 2 Type II and ISO 27001 active.');
+    expect(merged[0]?.owner).toBe('Morgan Security');
+
+    // TeamworkGraphProvider handles aliased loomName/goalName and excludes self DEAL-1 from roadmapItems
+    const twg = new TeamworkGraphProvider({
+      requestJiraAsUser: async (url: Route) => {
+        if (url.value.includes('/myself')) {
+          return makeMockApiResponse(200, { accountId: 'viewer-1' });
+        }
+        return makeMockApiResponse(200, {
+          id: '10001',
+          fields: {
+            summary: 'Deal Desk parent',
+            description: 'See https://www.loom.com/share/aliasedloom1234567890'
+          }
+        });
+      },
+      requestTeamworkGraph: async (
+        _query: string,
+        _variables?: Record<string, unknown>,
+        operationName?: string
+      ) => {
+        if (operationName === OP_OBJECTS_BY_ARIS) {
+          return makeMockApiResponse(200, {
+            data: {
+              objects: [
+                {
+                  id: 'ari:cloud:jira:cloud-1:issue/10001',
+                  data: {
+                    __typename: 'JiraWorkItem',
+                    id: 'ari:cloud:jira:cloud-1:issue/10001',
+                    key: 'DEAL-1',
+                    summary: 'Deal Desk parent',
+                    webUrl: 'https://tochi-3000.atlassian.net/browse/DEAL-1',
+                    status: { name: 'Open' }
+                  }
+                },
+                {
+                  id: 'ari:cloud:loom::video/aliasedloom1234567890',
+                  data: {
+                    __typename: 'LoomVideo',
+                    id: 'ari:cloud:loom::video/aliasedloom1234567890',
+                    loomName: 'Aliased SSO Video',
+                    loomUrl: 'https://www.loom.com/share/aliasedloom1234567890',
+                    transcript: {
+                      phrases: [{ speakerName: 'Jordan', ts: 30, value: 'SAML SSO ships Q2 2027.' }]
+                    }
+                  }
+                },
+                {
+                  id: 'ari:cloud:goal::goal/77',
+                  data: {
+                    __typename: 'AtlassianGoal',
+                    id: 'ari:cloud:goal::goal/77',
+                    goalName: 'Enterprise Identity',
+                    goalUrl: 'https://tochi-3000.atlassian.net/goals/77',
+                    key: 'GOAL-77',
+                    owner: { id: 'ari:cloud:identity::user/sme-goal', name: 'Taylor Goal' }
+                  }
+                }
+              ]
+            }
+          });
+        }
+        return makeMockApiResponse(200, { data: {} });
+      }
+    });
+
+    const twgBundle = await twg.getContext({
+      issueKey: 'DEAL-1',
+      cloudId: 'cloud-1',
+      questionText: 'SAML SSO timeline?'
+    });
+    expect(twgBundle.roadmapItems.some((i) => i.key === 'DEAL-1')).toBe(false);
+    expect(twgBundle.loomTranscripts[0]?.title).toBe('Aliased SSO Video');
+    expect(twgBundle.loomTranscripts[0]?.timestampedUrl).toBe(
+      'https://www.loom.com/share/aliasedloom1234567890?t=30'
+    );
+    expect(
+      twgBundle.candidateSmes.some((s) => s.accountId === 'sme-goal' && s.ownershipReason.includes('Enterprise Identity'))
+    ).toBe(true);
+
+    // RestFallbackProvider excludes DEAL-1 in JQL & output and deduplicates duplicate Confluence hits
+    let capturedBody = '';
+    const rest = new RestFallbackProvider({
+      requestJiraAsUser: async (url: Route, init?: RequestInit) => {
+        if (url.value.includes('/search/jql')) {
+          capturedBody = String(init?.body ?? '');
+          return makeMockApiResponse(200, {
+            issues: [
+              { id: '1', key: 'DEAL-1', fields: { summary: 'Self ticket', status: { name: 'Open' } } },
+              { id: '2', key: 'TO-1', fields: { summary: 'Enterprise SSO v2', status: { name: 'To Do' }, duedate: '2027-03-31' } }
+            ]
+          });
+        }
+        return makeMockApiResponse(200, []);
+      },
+      requestConfluenceAsUser: async () =>
+        makeMockApiResponse(200, {
+          _links: { base: 'https://tochi-3000.atlassian.net/wiki' },
+          results: [
+            { title: 'Security & Architecture FAQ', excerpt: '', url: '/spaces/SEC/pages/555', content: { id: '555' } },
+            { title: 'Security & Architecture FAQ', excerpt: 'SOC 2 Type II active.', url: '/spaces/SEC/pages/555', content: { id: '555' } }
+          ]
+        })
+    });
+
+    const restBundle = await rest.getContext({
+      issueKey: 'DEAL-1',
+      questionText: 'SOC 2 and SAML SSO?'
+    });
+    expect(capturedBody).toContain('key != \\"DEAL-1\\"');
+    expect(restBundle.roadmapItems.map((i) => i.key)).toEqual(['TO-1']);
+    expect(restBundle.confluenceDocs).toHaveLength(1);
+    expect(restBundle.confluenceDocs[0]?.excerpt).toBe('SOC 2 Type II active.');
   });
 });

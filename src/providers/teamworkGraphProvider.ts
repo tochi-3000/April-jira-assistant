@@ -12,6 +12,7 @@ import {
   extractSearchKeywords,
   formatTimestampedLoomUrl,
   LoomTranscriptMatch,
+  mergeConfluenceDocs,
   RoadmapContextItem
 } from './types';
 
@@ -38,7 +39,7 @@ export const OP_USER_CONTENT = 'dealdesk_userContent';
 export const OP_USER_LOOM_VIDEOS = 'dealdesk_userCreatedLoomVideos';
 export const OP_CONFLUENCE_PAGE_OWNERS = 'dealdesk_confluencePageOwners';
 
-const OBJECTS_BY_ARIS_QUERY = `
+export const OBJECTS_BY_ARIS_QUERY = `
   query ${OP_OBJECTS_BY_ARIS}($ids: [ID!]!) {
     objects(ids: $ids) {
       id
@@ -75,8 +76,8 @@ const OBJECTS_BY_ARIS_QUERY = `
         }
         ... on LoomVideo {
           id
-          name
-          url
+          loomName: name
+          loomUrl: url
           createdAt
           owner {
             id
@@ -92,9 +93,9 @@ const OBJECTS_BY_ARIS_QUERY = `
         }
         ... on AtlassianGoal {
           id
-          name
+          goalName: name
           key
-          url
+          goalUrl: url
           dueDateStartedAt
           dueDateEndedAt
           owner {
@@ -278,7 +279,9 @@ interface GraphLoomPhrase {
 interface GraphLoomVideoNode {
   __typename?: string;
   id?: string;
+  loomName?: string | null;
   name?: string | null;
+  loomUrl?: string | null;
   url?: string | null;
   createdAt?: string | null;
   owner?: GraphUserNode | null;
@@ -290,8 +293,10 @@ interface GraphLoomVideoNode {
 interface GraphAtlassianGoalNode {
   __typename?: string;
   id?: string;
+  goalName?: string | null;
   name?: string | null;
   key?: string | null;
+  goalUrl?: string | null;
   url?: string | null;
   dueDateStartedAt?: string | null;
   dueDateEndedAt?: string | null;
@@ -496,14 +501,16 @@ export class TeamworkGraphProvider implements ContextProvider {
     loomTranscripts: LoomTranscriptMatch[],
     candidateSmes: CandidateSme[]
   ): void {
-    if (!video.url || !video.name) {
+    const videoName = video.loomName ?? video.name;
+    const videoUrl = video.loomUrl ?? video.url;
+    if (!videoUrl || !videoName) {
       return;
     }
 
     this.pushSmeFromUser(
       candidateSmes,
       video.owner,
-      `Loom video owner (${video.name})`
+      `Loom video owner (${videoName})`
     );
 
     const phrases = video.transcript?.phrases ?? [];
@@ -520,12 +527,12 @@ export class TeamworkGraphProvider implements ContextProvider {
         typeof phrase.ts === 'number' && Number.isFinite(phrase.ts)
           ? Math.max(0, Math.floor(phrase.ts))
           : 0;
-      const videoAri = video.id ?? toLoomAri(video.url);
+      const videoAri = video.id ?? toLoomAri(videoUrl);
       loomTranscripts.push({
         videoAri,
-        url: video.url,
-        timestampedUrl: formatTimestampedLoomUrl(video.url, ts),
-        title: video.name,
+        url: videoUrl,
+        timestampedUrl: formatTimestampedLoomUrl(videoUrl, ts),
+        title: videoName,
         speakerName: phrase.speakerName ?? null,
         timestampSec: ts,
         phraseValue: phrase.value ?? '',
@@ -575,6 +582,9 @@ export class TeamworkGraphProvider implements ContextProvider {
     fallbackIssueKey: string
   ): void {
     if (!item.key || !item.summary) {
+      return;
+    }
+    if (item.key.trim().toUpperCase() === fallbackIssueKey.trim().toUpperCase()) {
       return;
     }
 
@@ -791,7 +801,7 @@ export class TeamworkGraphProvider implements ContextProvider {
           this.pushSmeFromUser(
             candidateSmes,
             goalNode.owner,
-            `Atlassian Goal owner (${goalNode.name ?? goalNode.key ?? 'Goal'})`
+            `Atlassian Goal owner (${goalNode.goalName ?? goalNode.name ?? goalNode.key ?? 'Goal'})`
           );
         }
       }
@@ -871,7 +881,7 @@ export class TeamworkGraphProvider implements ContextProvider {
     }
 
     // Step 4: Resolve explicit Confluence page owners for discovered pages
-    const uniqueDocs = dedupeByKey(confluenceDocs, (d) => d.ari || d.url).slice(
+    const uniqueDocs = mergeConfluenceDocs(confluenceDocs).slice(
       0,
       maxPerSource
     );

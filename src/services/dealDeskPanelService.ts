@@ -24,7 +24,11 @@ import { computeConfidenceScore } from '../domain/confidenceScorer';
 import { evaluateRoadmapConflicts } from '../domain/conflictEngine';
 import { serializeSanitizedCsv } from '../domain/csvSanitizer';
 import { resilientContextProvider } from '../providers/resilientContextProvider';
-import { ContextBundle, ContextProvider } from '../providers/types';
+import {
+  ContextBundle,
+  ContextProvider,
+  mergeConfluenceDocs
+} from '../providers/types';
 import {
   buildMultipartFileBody,
   JiraAttachmentSummary,
@@ -192,7 +196,8 @@ function formatSecLabel(sec: number): string {
 
 function buildDeterministicDraftFromBundle(
   bundle: ContextBundle,
-  conflictDetail: string | null
+  conflictDetail: string | null,
+  blockingItemKey?: string | null
 ): string {
   const parts: string[] = [];
 
@@ -213,10 +218,14 @@ function buildDeterministicDraftFromBundle(
   }
 
   if (parts.length === 0) {
-    if (bundle.roadmapItems[0]) {
-      const item = bundle.roadmapItems[0];
+    const preferredRoadmap = blockingItemKey
+      ? bundle.roadmapItems.find(
+          (i) => i.key.toUpperCase() === blockingItemKey.toUpperCase()
+        ) ?? bundle.roadmapItems[0]
+      : bundle.roadmapItems[0];
+    if (preferredRoadmap) {
       parts.push(
-        `Tracked on Jira roadmap ${item.key} (${item.summary}, status: ${item.status}${item.dueDate ? `, due: ${item.dueDate}` : ''}). Requires SME verification for final buyer wording.`
+        `Tracked on Jira roadmap ${preferredRoadmap.key} (${preferredRoadmap.summary}, status: ${preferredRoadmap.status}${preferredRoadmap.dueDate ? `, due: ${preferredRoadmap.dueDate}` : ''}). Requires SME verification for final buyer wording.`
       );
     } else {
       parts.push(
@@ -969,8 +978,9 @@ export async function runDeterministicFallbackScan(
       blockingItemKey: conflict.blockingItemKey
     });
 
+    const dedupedConfluence = mergeConfluenceDocs(bundle.confluenceDocs);
     const citationsForDraft: CreateCitationInput[] = [
-      ...bundle.confluenceDocs.slice(0, 2).map((doc) => ({
+      ...dedupedConfluence.slice(0, 2).map((doc) => ({
         sourceType: 'CONFLUENCE' as const,
         sourceAri: doc.ari,
         sourceUrl: doc.url,
@@ -989,6 +999,30 @@ export async function runDeterministicFallbackScan(
         sourceUpdatedAt: loom.recordedAt
       }))
     ];
+
+    if (conflict.hasConflict && conflict.blockingItemKey) {
+      const blockingItem = bundle.roadmapItems.find(
+        (item) => item.key.toUpperCase() === conflict.blockingItemKey!.toUpperCase()
+      );
+      if (
+        blockingItem &&
+        !citationsForDraft.some(
+          (c) =>
+            c.sourceType === 'JIRA' &&
+            (c.sourceAri === blockingItem.ari || c.sourceUrl === blockingItem.url)
+        )
+      ) {
+        citationsForDraft.push({
+          sourceType: 'JIRA',
+          sourceAri: blockingItem.ari,
+          sourceUrl: blockingItem.url,
+          title: `${blockingItem.key}: ${blockingItem.summary}`.slice(0, 255),
+          excerpt: `Status: ${blockingItem.status}${blockingItem.dueDate ? ` | Due: ${blockingItem.dueDate}` : ''}`,
+          timestampSec: null,
+          sourceUpdatedAt: null
+        });
+      }
+    }
 
     if (citationsForDraft.length === 0 && bundle.roadmapItems[0]) {
       const item = bundle.roadmapItems[0];
@@ -1012,7 +1046,11 @@ export async function runDeterministicFallbackScan(
       conflictFlag: conflict.hasConflict
     });
 
-    const draftAnswer = buildDeterministicDraftFromBundle(bundle, conflict.detail);
+    const draftAnswer = buildDeterministicDraftFromBundle(
+      { ...bundle, confluenceDocs: dedupedConfluence },
+      conflict.detail,
+      conflict.blockingItemKey
+    );
     const saved = await repo.updateQuestionDraftOptimistic({
       questionId: question.id,
       expectedVersion: question.version,

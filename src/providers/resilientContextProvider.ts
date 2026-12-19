@@ -3,12 +3,12 @@ import { RestFallbackProvider } from './restFallbackProvider';
 import { TeamworkGraphProvider } from './teamworkGraphProvider';
 import {
   CandidateSme,
-  ConfluenceContextDoc,
   ContextBundle,
   ContextProvider,
   ContextQueryInput,
   dedupeByKey,
   LoomTranscriptMatch,
+  mergeConfluenceDocs,
   RoadmapContextItem
 } from './types';
 
@@ -82,10 +82,10 @@ export class ResilientContextProvider implements ContextProvider {
       primaryBundle.roadmapItems.length === 0
     ) {
       const restBundle = await this.fallback.getContext(input);
-      const mergedDocs = dedupeByKey<ConfluenceContextDoc>(
-        [...primaryBundle.confluenceDocs, ...restBundle.confluenceDocs],
-        (doc) => doc.ari || doc.url
-      ).slice(0, maxPerSource);
+      const mergedDocs = mergeConfluenceDocs([
+        ...primaryBundle.confluenceDocs,
+        ...restBundle.confluenceDocs
+      ]).slice(0, maxPerSource);
 
       const mergedRoadmap = dedupeByKey<RoadmapContextItem>(
         [...primaryBundle.roadmapItems, ...restBundle.roadmapItems],

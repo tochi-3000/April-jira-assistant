@@ -233,3 +233,83 @@ export function dedupeByKey<T>(items: T[], getKey: (item: T) => string): T[] {
   }
   return result;
 }
+
+/**
+ * Produces a canonical deduplication key for a Confluence page across
+ * Teamwork Graph (cloudId-bearing ARI) and REST search (cloudId-less ARI).
+ */
+export function canonicalConfluenceDocKey(
+  doc: Pick<ConfluenceContextDoc, 'ari' | 'url' | 'title'>
+): string {
+  const ariMatch = /page\/(\d+)/i.exec(doc.ari ?? '');
+  if (ariMatch?.[1]) {
+    return `confluence:page:${ariMatch[1]}`;
+  }
+
+  const urlMatch = /\/pages\/(\d+)/i.exec(doc.url ?? '');
+  if (urlMatch?.[1]) {
+    return `confluence:page:${urlMatch[1]}`;
+  }
+
+  const trimmedUrl = (doc.url ?? '').trim();
+  if (trimmedUrl && trimmedUrl !== '/wiki') {
+    const normalizedUrl = trimmedUrl
+      .split('#')[0]!
+      .split('?')[0]!
+      .replace(/\/+$/, '')
+      .toLowerCase();
+    if (normalizedUrl && normalizedUrl !== '/wiki') {
+      return `confluence:url:${normalizedUrl}`;
+    }
+  }
+
+  return `confluence:title:${(doc.title ?? '').trim().toLowerCase()}`;
+}
+
+function pickRicherConfluenceDoc(
+  current: ConfluenceContextDoc,
+  candidate: ConfluenceContextDoc
+): ConfluenceContextDoc {
+  const hasCloudAri = (ari: string): boolean => /^ari:cloud:confluence:[^:]+:page\//i.test(ari);
+
+  return {
+    ari: hasCloudAri(current.ari)
+      ? current.ari
+      : hasCloudAri(candidate.ari)
+        ? candidate.ari
+        : current.ari || candidate.ari,
+    url:
+      current.url && current.url !== '/wiki'
+        ? current.url
+        : candidate.url || current.url,
+    title: current.title || candidate.title,
+    excerpt:
+      current.excerpt.trim().length > 0
+        ? current.excerpt
+        : candidate.excerpt.trim().length > 0
+          ? candidate.excerpt
+          : current.excerpt,
+    lastUpdatedAt: current.lastUpdatedAt ?? candidate.lastUpdatedAt,
+    owner: current.owner ?? candidate.owner
+  };
+}
+
+/**
+ * Deduplicates Confluence documents by canonical page identity while merging
+ * richer metadata (excerpt, lastUpdatedAt, owner, cloudId-bearing ARI).
+ */
+export function mergeConfluenceDocs(
+  docs: ReadonlyArray<ConfluenceContextDoc>
+): ConfluenceContextDoc[] {
+  const byKey = new Map<string, ConfluenceContextDoc>();
+  for (const doc of docs) {
+    const key = canonicalConfluenceDocKey(doc);
+    const existing = byKey.get(key);
+    if (!existing) {
+      byKey.set(key, doc);
+    } else {
+      byKey.set(key, pickRicherConfluenceDoc(existing, doc));
+    }
+  }
+  return [...byKey.values()];
+}

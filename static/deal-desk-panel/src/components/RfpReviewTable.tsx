@@ -86,12 +86,19 @@ export function RfpReviewTable({
   const [escalateReason, setEscalateReason] = useState<string>('');
 
   useEffect(() => {
+    const byId = new Map(questions.map((q) => [q.id, q]));
     setDraftEdits((prev) => {
+      let changed = false;
       const next: Record<string, string> = {};
-      for (const q of questions) {
-        next[q.id] = prev[q.id] !== undefined ? prev[q.id]! : (q.draft_answer ?? '');
+      for (const [id, text] of Object.entries(prev)) {
+        const q = byId.get(id);
+        if (!q || text === (q.draft_answer ?? '')) {
+          changed = true;
+          continue;
+        }
+        next[id] = text;
       }
-      return next;
+      return changed ? next : prev;
     });
   }, [questions]);
 
@@ -266,9 +273,19 @@ export function RfpReviewTable({
                   value={currentText}
                   disabled={isBusy}
                   placeholder="Draft answer pending — click 'Draft Pending with Rovo' or write an answer here..."
-                  onChange={(e) =>
-                    setDraftEdits((prev) => ({ ...prev, [q.id]: e.target.value }))
-                  }
+                  onChange={(e) => {
+                    const value = e.target.value;
+                    const serverValue = q.draft_answer ?? '';
+                    setDraftEdits((prev) => {
+                      if (value === serverValue) {
+                        if (!(q.id in prev)) return prev;
+                        const copy = { ...prev };
+                        delete copy[q.id];
+                        return copy;
+                      }
+                      return { ...prev, [q.id]: value };
+                    });
+                  }}
                 />
               </div>
 
@@ -281,17 +298,22 @@ export function RfpReviewTable({
               )}
 
               {q.escalation_issue_key && (
-                <div style={{ fontSize: '12px' }}>
-                  Escalation Subtask:{' '}
-                  <button
-                    type="button"
-                    className="dd-chip"
-                    onClick={() =>
-                      void openExternalUrl(`/browse/${q.escalation_issue_key}`)
-                    }
-                  >
-                    {q.escalation_issue_key}
-                  </button>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', fontSize: '12px' }}>
+                  <span>
+                    Escalation Subtask:{' '}
+                    <button
+                      type="button"
+                      className="dd-chip"
+                      onClick={() =>
+                        void openExternalUrl(`/browse/${q.escalation_issue_key}`)
+                      }
+                    >
+                      {q.escalation_issue_key}
+                    </button>
+                  </span>
+                  <span style={{ fontSize: '11px', opacity: 0.78 }}>
+                    Open {q.escalation_issue_key}, paste a <code>loom.com/share/...</code> link in a comment, then click <strong>Re-sync Loom Answer</strong>.
+                  </span>
                 </div>
               )}
 
@@ -348,6 +370,7 @@ export function RfpReviewTable({
                     className="dd-btn dd-btn-warning dd-btn-sm"
                     disabled={isBusy}
                     onClick={() => onResyncLoom(q)}
+                    title="Scans the escalation subtask comments and description for loom.com/share/... links and refreshes this draft from Teamwork Graph transcripts."
                   >
                     {isBusy ? 'Syncing Loom...' : 'Re-sync Loom Answer'}
                   </button>
