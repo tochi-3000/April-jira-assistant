@@ -396,12 +396,25 @@ function extractConfluencePageIdsFromText(text: string): string[] {
   return [...ids];
 }
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+const GENERIC_KEYWORD_STOPWORDS = new Set(['all']);
+
 function matchesAnyKeyword(text: string, keywords: string[]): boolean {
   if (keywords.length === 0) {
     return true;
   }
-  const lower = text.toLowerCase();
-  return keywords.some((kw) => lower.includes(kw.toLowerCase()));
+  const haystack = text;
+  return keywords.some((kw) => {
+    const trimmed = kw.trim();
+    if (trimmed.length < 2 || GENERIC_KEYWORD_STOPWORDS.has(trimmed.toLowerCase())) {
+      return false;
+    }
+    const pattern = new RegExp(`\\b${escapeRegExp(trimmed)}\\b`, 'i');
+    return pattern.test(haystack);
+  });
 }
 
 function computeLatestIsoDate(dates: Array<string | null | undefined>): string | null {
@@ -700,6 +713,7 @@ export class TeamworkGraphProvider implements ContextProvider {
 
     const goalTargetByIssueAri = new Map<string, string>();
     const discoveredJiraItems: GraphJiraWorkItemNode[] = [];
+    let twgRawNodesSeen = 0;
 
     if (jiraWorkItemAris.length > 0) {
       const primaryIssueAri = jiraWorkItemAris[0]!;
@@ -724,6 +738,7 @@ export class TeamworkGraphProvider implements ContextProvider {
         if (!goal) {
           continue;
         }
+        twgRawNodesSeen += 1;
         goalDates.push(goal.dueDateEndedAt);
         this.pushSmeFromUser(
           candidateSmes,
@@ -738,7 +753,15 @@ export class TeamworkGraphProvider implements ContextProvider {
 
       for (const edge of hierarchyRes.data?.jiraWorkItemHierarchy?.edges ?? []) {
         const node = edge?.node;
-        if (node) {
+        if (!node) {
+          continue;
+        }
+        twgRawNodesSeen += 1;
+        if (
+          node.key &&
+          node.key.trim().toUpperCase() !== input.issueKey.trim().toUpperCase() &&
+          matchesAnyKeyword(`${node.summary ?? ''} ${node.description ?? ''}`, keywords)
+        ) {
           discoveredJiraItems.push(node);
         }
       }
@@ -767,6 +790,7 @@ export class TeamworkGraphProvider implements ContextProvider {
         if (!node) {
           continue;
         }
+        twgRawNodesSeen += 1;
         const typename = node.__typename;
         if (typename === 'JiraWorkItem' || ('key' in node && 'summary' in node)) {
           const jiraNode = node as GraphJiraWorkItemNode;
@@ -779,16 +803,24 @@ export class TeamworkGraphProvider implements ContextProvider {
               }
             }
           }
-          discoveredJiraItems.push(jiraNode);
+          if (
+            jiraNode.key &&
+            jiraNode.key.trim().toUpperCase() !== input.issueKey.trim().toUpperCase() &&
+            matchesAnyKeyword(
+              `${jiraNode.summary ?? ''} ${jiraNode.description ?? ''}`,
+              keywords
+            )
+          ) {
+            discoveredJiraItems.push(jiraNode);
+          }
         } else if (
           typename === 'ConfluencePage' ||
           ('webUrl' in node && 'title' in node)
         ) {
-          this.collectConfluencePage(
-            node as GraphConfluencePageNode,
-            confluenceDocs,
-            candidateSmes
-          );
+          const pageNode = node as GraphConfluencePageNode;
+          if (matchesAnyKeyword(pageNode.title ?? '', keywords)) {
+            this.collectConfluencePage(pageNode, confluenceDocs, candidateSmes);
+          }
         } else if (typename === 'LoomVideo' || 'transcript' in node) {
           this.collectLoomVideoMatches(
             node as GraphLoomVideoNode,
@@ -817,6 +849,7 @@ export class TeamworkGraphProvider implements ContextProvider {
       for (const entry of extraLoomRes.data?.objects ?? []) {
         const node = entry?.data;
         if (node && (node.__typename === 'LoomVideo' || 'transcript' in node)) {
+          twgRawNodesSeen += 1;
           this.collectLoomVideoMatches(
             node as GraphLoomVideoNode,
             keywords,
@@ -850,6 +883,7 @@ export class TeamworkGraphProvider implements ContextProvider {
         if (!node) {
           continue;
         }
+        twgRawNodesSeen += 1;
         if ('title' in node && node.title) {
           if (matchesAnyKeyword(node.title, keywords)) {
             this.collectConfluencePage(node, confluenceDocs, candidateSmes);
@@ -864,6 +898,7 @@ export class TeamworkGraphProvider implements ContextProvider {
       for (const edge of userLoomRes.data?.atlassianUserCreatedLoomVideos?.edges ?? []) {
         const video = edge?.node;
         if (video) {
+          twgRawNodesSeen += 1;
           this.collectLoomVideoMatches(video, keywords, loomTranscripts, candidateSmes);
         }
       }
@@ -930,12 +965,13 @@ export class TeamworkGraphProvider implements ContextProvider {
 
     const totalEvidenceNodes =
       uniqueDocs.length + uniqueRoadmap.length + uniqueLoom.length;
-    const silentOmissionDetected = totalEvidenceNodes === 0;
+    const silentOmissionDetected = totalEvidenceNodes === 0 && twgRawNodesSeen === 0;
 
     if (silentOmissionDetected) {
       logger.warn('twg_silent_omission_detected', {
         issueKey: input.issueKey,
         totalEvidenceNodes,
+        twgRawNodesSeen,
         warnings: warnings.slice(0, 5)
       });
     }

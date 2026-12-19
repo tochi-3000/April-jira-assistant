@@ -7,8 +7,15 @@ import {
   evaluateRoadmapConflicts,
   isUnscheduledRoadmapStatus
 } from '../src/domain/conflictEngine';
+import {
+  cleanConfluenceExcerpt,
+  decodeHtmlEntities,
+  extractBestConfluencePassage,
+  trimAtWordBoundary
+} from '../src/providers/confluenceExcerpt';
 import { ResilientContextProvider } from '../src/providers/resilientContextProvider';
 import { RestFallbackProvider } from '../src/providers/restFallbackProvider';
+import { SAMPLE_CONFLUENCE_PAGES } from '../src/services/demoSeederService';
 import {
   OBJECTS_BY_ARIS_QUERY,
   OP_CONFLUENCE_PAGE_OWNERS,
@@ -1082,5 +1089,224 @@ describe('Phase 3: Resilient Context Provider (TWG + Silent-Omission Fallback + 
     expect(restBundle.roadmapItems.map((i) => i.key)).toEqual(['TO-1']);
     expect(restBundle.confluenceDocs).toHaveLength(1);
     expect(restBundle.confluenceDocs[0]?.excerpt).toBe('SOC 2 Type II active.');
+  });
+
+  it('filters unrelated linked Jira epics and Confluence pages from net-new Legal questions without flagging silent omission', async () => {
+    const twg = new TeamworkGraphProvider({
+      requestJiraAsUser: async (url: Route) => {
+        if (url.value.includes('/myself')) {
+          return makeMockApiResponse(200, { accountId: 'viewer-1' });
+        }
+        return makeMockApiResponse(200, {
+          id: '10004',
+          fields: {
+            summary: 'DEAL-4',
+            description:
+              '[Deal Desk Sample Context] https://clean-test-dealdesk.atlassian.net/wiki/spaces/SEC/pages/101 | https://clean-test-dealdesk.atlassian.net/wiki/spaces/SEC/pages/102',
+            issuelinks: [{ inwardIssue: { id: '10002', key: 'DEAL-2' } }]
+          }
+        });
+      },
+      requestTeamworkGraph: async (
+        _query: string,
+        _variables?: Record<string, unknown>,
+        operationName?: string
+      ) => {
+        if (operationName === OP_OBJECTS_BY_ARIS) {
+          return makeMockApiResponse(200, {
+            data: {
+              objects: [
+                {
+                  id: 'ari:cloud:jira:cloud-1:issue/10002',
+                  data: {
+                    __typename: 'JiraWorkItem',
+                    id: 'ari:cloud:jira:cloud-1:issue/10002',
+                    key: 'DEAL-2',
+                    summary: '[Deal Desk Sample] Enterprise SSO v2 — SAML 2.0 & SCIM 2.0 Provisioning',
+                    description: 'Scheduled for 2027-04-18.',
+                    webUrl: 'https://clean-test-dealdesk.atlassian.net/browse/DEAL-2',
+                    dueAt: '2027-04-18T00:00:00Z',
+                    status: { name: 'To Do' }
+                  }
+                },
+                {
+                  id: 'ari:cloud:confluence:cloud-1:page/101',
+                  data: {
+                    __typename: 'ConfluencePage',
+                    id: 'ari:cloud:confluence:cloud-1:page/101',
+                    title: '[Deal Desk Sample] SOC 2, Encryption & Platform Architecture Standards',
+                    webUrl: 'https://clean-test-dealdesk.atlassian.net/wiki/spaces/SEC/pages/101',
+                    lastUpdatedAt: '2026-12-19T00:00:00Z'
+                  }
+                },
+                {
+                  id: 'ari:cloud:confluence:cloud-1:page/102',
+                  data: {
+                    __typename: 'ConfluencePage',
+                    id: 'ari:cloud:confluence:cloud-1:page/102',
+                    title: '[Deal Desk Sample] Data Residency, Privacy & AI Governance Policy',
+                    webUrl: 'https://clean-test-dealdesk.atlassian.net/wiki/spaces/SEC/pages/102',
+                    lastUpdatedAt: '2026-12-19T00:00:00Z'
+                  }
+                }
+              ]
+            }
+          });
+        }
+        if (operationName === OP_USER_CONTENT) {
+          return makeMockApiResponse(200, {
+            data: {
+              atlassianUserContent: {
+                edges: [
+                  {
+                    node: {
+                      id: 'ari:cloud:confluence:cloud-1:page/103',
+                      title: 'Generally Installed Firewall Checklist',
+                      webUrl: 'https://clean-test-dealdesk.atlassian.net/wiki/spaces/SEC/pages/103',
+                      lastUpdatedAt: '2026-12-19T00:00:00Z'
+                    }
+                  }
+                ]
+              }
+            }
+          });
+        }
+        return makeMockApiResponse(200, { data: {} });
+      }
+    });
+
+    // 1. Net-new Legal question must NOT inherit unrelated SSO Epic or Security/Residency pages
+    //    and word-boundary filter must NOT match generic "all" inside "Installed" / "Generally".
+    const legalBundle = await twg.getContext({
+      issueKey: 'DEAL-4',
+      cloudId: 'cloud-1',
+      questionText:
+        'Will the vendor accept all uncapped consequential damages liability and a custom 15-minute P1 SLA financial credit schedule?',
+      category: 'Legal & Procurement'
+    });
+    expect(legalBundle.confluenceDocs).toHaveLength(0);
+    expect(legalBundle.roadmapItems).toHaveLength(0);
+    expect(legalBundle.loomTranscripts).toHaveLength(0);
+    expect(legalBundle.diagnostics.twgSilentOmissionDetected).toBe(false);
+    expect(
+      evaluateRoadmapConflicts({
+        requestedDate: '2027-01-08',
+        roadmapItems: legalBundle.roadmapItems
+      }).hasConflict
+    ).toBe(false);
+
+    // 2. SSO question on the exact same issue MUST still match DEAL-2 and flag +90d conflict.
+    const ssoBundle = await twg.getContext({
+      issueKey: 'DEAL-4',
+      cloudId: 'cloud-1',
+      questionText: 'Do you support Enterprise SAML 2.0 SSO with JIT provisioning?',
+      category: 'Identity & Access'
+    });
+    expect(ssoBundle.roadmapItems.map((i) => i.key)).toEqual(['DEAL-2']);
+    const ssoConflict = evaluateRoadmapConflicts({
+      requestedDate: '2027-01-18',
+      roadmapItems: ssoBundle.roadmapItems
+    });
+    expect(ssoConflict.hasConflict).toBe(true);
+    expect(ssoConflict.deltaDays).toBe(90);
+  });
+
+  it('decodes HTML entities, trims at word boundaries, and extracts exact matching sections from Confluence v2 storage HTML', async () => {
+    expect(decodeHtmlEntities('Security &amp; Audit &quot;v2&quot; &#39;ok&#39; &#x2014;')).toBe(
+      'Security & Audit "v2" \'ok\' —'
+    );
+    expect(cleanConfluenceExcerpt('<p>SOC 2 &amp; @@@hl@@@ISO 27001@@@endhl@@@</p>')).toBe(
+      'SOC 2 & ISO 27001'
+    );
+
+    const longSentence =
+      'Current audit reports and bridge letters are available to enterprise buyers under a mutual NDA and are updated annually.';
+    const trimmed = trimAtWordBoundary(longSentence, 78);
+    expect(trimmed.length).toBeLessThanOrEqual(78);
+    expect(trimmed.endsWith('…')).toBe(true);
+    expect(trimmed).not.toMatch(/buyers u/);
+
+    const page1Html = SAMPLE_CONFLUENCE_PAGES[0]!.storageHtml;
+    const enc = extractBestConfluencePassage(
+      page1Html,
+      'Describe encryption standards for customer data at rest (AES-256) and in transit (TLS 1.3), including AWS KMS key rotation.',
+      'Encryption'
+    );
+    expect(enc.excerpt).toContain('AES-256');
+    expect(enc.excerpt).toContain('TLS 1.3');
+    expect(enc.excerpt).not.toContain('&amp;');
+
+    const apiPassage = extractBestConfluencePassage(
+      page1Html,
+      'What are your documented REST API rate limits, webhook retry guarantees, and tenant isolation controls?',
+      'Architecture & Scale'
+    );
+    expect(apiPassage.excerpt).toContain('1,000 requests per minute');
+    expect(apiPassage.excerpt).toContain('webhook');
+
+    const bcdr = extractBestConfluencePassage(
+      page1Html,
+      'Confirm whether the Legacy BCDR Policy was audited within the last 12 months and guarantees a sub-15-minute RTO.',
+      'Governance & BCDR'
+    );
+    expect(bcdr.excerpt).toContain('14 months ago');
+
+    const sla = extractBestConfluencePassage(
+      page1Html,
+      'Does your platform guarantee 99.99% uptime SLA with automated status notifications?',
+      'Availability & SLA'
+    );
+    expect(sla.excerpt).toContain('99.99% uptime SLA');
+
+    // RestFallbackProvider fetches v2 storage body and ranks higher-scoring page first,
+    // while gracefully keeping decoded CQL excerpt when v2 returns 403.
+    const rest = new RestFallbackProvider({
+      requestJiraAsUser: async (url: Route) =>
+        url.value.includes('/components')
+          ? makeMockApiResponse(200, [])
+          : makeMockApiResponse(200, { issues: [] }),
+      requestConfluenceAsUser: async (url: Route) => {
+        if (url.value.includes('/wiki/rest/api/search')) {
+          return makeMockApiResponse(200, {
+            _links: { base: 'https://clean-test.atlassian.net/wiki' },
+            results: [
+              {
+                title: 'SOC 2 &amp; Platform Architecture',
+                excerpt: 'SOC 2 &amp; ISO 27001 summary',
+                url: '/spaces/SEC/pages/101',
+                content: { id: '101' }
+              },
+              {
+                title: 'Data Residency &amp; AI Policy',
+                excerpt: 'EU Frankfurt &amp; AI training policy',
+                url: '/spaces/SEC/pages/102',
+                content: { id: '102' }
+              }
+            ]
+          });
+        }
+        if (url.value.includes('/wiki/api/v2/pages/101?body-format=storage')) {
+          return makeMockApiResponse(200, {
+            id: '101',
+            body: { storage: { value: page1Html } }
+          });
+        }
+        if (url.value.includes('/wiki/api/v2/pages/102?body-format=storage')) {
+          return makeMockApiResponse(403, { message: 'Forbidden' });
+        }
+        return makeMockApiResponse(404, {});
+      }
+    });
+
+    const bundle = await rest.getContext({
+      issueKey: 'DEAL-5',
+      questionText:
+        'What are your documented REST API rate limits, webhook retry guarantees, and tenant isolation controls?',
+      category: 'Architecture & Scale'
+    });
+    expect(bundle.confluenceDocs[0]?.ari).toContain('page/101');
+    expect(bundle.confluenceDocs[0]?.excerpt).toContain('1,000 requests per minute');
+    expect(bundle.confluenceDocs[0]?.excerpt).not.toContain('&amp;');
+    expect(bundle.confluenceDocs[1]?.excerpt).toBe('EU Frankfurt & AI training policy');
   });
 });

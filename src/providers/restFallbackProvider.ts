@@ -2,6 +2,11 @@ import api, { APIResponse, RequestInit, route, Route } from '@forge/api';
 import { logger } from '../config/logger';
 import { extractRequestedDate } from '../domain/dateExtractor';
 import {
+  cleanConfluenceExcerpt,
+  extractBestConfluencePassage,
+  scoreTextRelevance
+} from './confluenceExcerpt';
+import {
   CandidateSme,
   ConfluenceContextDoc,
   ContextBundle,
@@ -89,6 +94,20 @@ interface RawConfluenceSearchResponse {
   };
 }
 
+interface RawConfluenceV2PageBodyResponse {
+  id?: string | number;
+  body?: {
+    storage?: {
+      value?: string;
+    };
+  };
+}
+
+function extractNumericConfluencePageId(ari: string): string | null {
+  const match = /page\/(\d+)$/i.exec(ari.trim());
+  return match?.[1] ?? null;
+}
+
 const VALID_PROJECT_KEY_RE = /^[A-Z][A-Z0-9_]{0,19}$/;
 const VALID_SPACE_KEY_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
@@ -128,17 +147,6 @@ function extractLatestSprintEndDate(
 
   dates.sort();
   return dates[dates.length - 1] ?? null;
-}
-
-function cleanConfluenceExcerpt(raw: string | undefined): string {
-  if (!raw) {
-    return '';
-  }
-  return raw
-    .replace(/@@@hl@@@|@@@endhl@@@/g, '')
-    .replace(/<[^>]+>/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
 }
 
 const VALID_ISSUE_KEY_RE = /^[A-Z][A-Z0-9_]{1,15}-\d+$/;
@@ -380,11 +388,82 @@ export class RestFallbackProvider implements ContextProvider {
       maxPerSource
     );
 
+    // Enrich top matched Confluence pages via v2 storage body (`read:page:confluence`)
+    // so multi-section pages return the exact paragraph matching the RFP question.
+    const scoredDocs = uniqueConfluenceDocs.map((doc) => ({
+      doc,
+      score: scoreTextRelevance(
+        `${doc.title} ${doc.excerpt}`,
+        input.questionText,
+        input.category
+      )
+    }));
+
+    const pagesToEnrich = scoredDocs
+      .slice(0, 3)
+      .map((entry, idx) => ({
+        idx,
+        pageId: extractNumericConfluencePageId(entry.doc.ari)
+      }))
+      .filter((item): item is { idx: number; pageId: string } => item.pageId !== null);
+
+    if (pagesToEnrich.length > 0) {
+      const pageBodyResults = await Promise.allSettled(
+        pagesToEnrich.map((item) =>
+          this.requestConfluence(
+            route`/wiki/api/v2/pages/${item.pageId}?body-format=storage`,
+            { headers: { Accept: 'application/json' } }
+          ).then(async (res) => ({ item, res }))
+        )
+      );
+
+      for (const settled of pageBodyResults) {
+        if (settled.status !== 'fulfilled' || !settled.value.res.ok) {
+          continue;
+        }
+        try {
+          const bodyData =
+            (await settled.value.res.json()) as RawConfluenceV2PageBodyResponse;
+          const storageHtml = bodyData.body?.storage?.value;
+          if (!storageHtml) {
+            continue;
+          }
+          const target = scoredDocs[settled.value.item.idx];
+          if (!target) {
+            continue;
+          }
+          const best = extractBestConfluencePassage(
+            storageHtml,
+            input.questionText,
+            input.category,
+            320
+          );
+          if (best.excerpt) {
+            const titleBonus = scoreTextRelevance(
+              target.doc.title,
+              input.questionText,
+              input.category
+            );
+            target.doc = {
+              ...target.doc,
+              excerpt: best.excerpt
+            };
+            target.score = best.score + titleBonus * 0.5;
+          }
+        } catch {
+          // Keep decoded CQL excerpt gracefully if v2 JSON body is malformed
+        }
+      }
+    }
+
+    scoredDocs.sort((a, b) => b.score - a.score);
+    const rankedConfluenceDocs = scoredDocs.map((entry) => entry.doc);
+
     const durationMs = Date.now() - startedAt;
     logger.info('rest_fallback_context_completed', {
       issueKey: input.issueKey,
       roadmapCount: roadmapItems.length,
-      confluenceCount: uniqueConfluenceDocs.length,
+      confluenceCount: rankedConfluenceDocs.length,
       smeCount: candidateSmes.length,
       durationMs
     });
@@ -392,7 +471,7 @@ export class RestFallbackProvider implements ContextProvider {
     return {
       issueKey: input.issueKey,
       keywords,
-      confluenceDocs: uniqueConfluenceDocs,
+      confluenceDocs: rankedConfluenceDocs,
       loomTranscripts: [],
       roadmapItems: roadmapItems.slice(0, maxPerSource),
       candidateSmes,

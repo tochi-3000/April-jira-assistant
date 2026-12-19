@@ -1,4 +1,5 @@
 import { logger } from '../config/logger';
+import { scoreTextRelevance } from './confluenceExcerpt';
 import { RestFallbackProvider } from './restFallbackProvider';
 import { TeamworkGraphProvider } from './teamworkGraphProvider';
 import {
@@ -37,13 +38,7 @@ export class ResilientContextProvider implements ContextProvider {
       });
     }
 
-    if (
-      !primaryBundle ||
-      primaryBundle.diagnostics.twgSilentOmissionDetected ||
-      (primaryBundle.confluenceDocs.length === 0 &&
-        primaryBundle.roadmapItems.length === 0 &&
-        primaryBundle.loomTranscripts.length === 0)
-    ) {
+    if (!primaryBundle || primaryBundle.diagnostics.twgSilentOmissionDetected) {
       logger.warn('context_provider_fallback_activated', {
         issueKey: input.issueKey,
         twgSilentOmissionDetected:
@@ -85,7 +80,18 @@ export class ResilientContextProvider implements ContextProvider {
       const mergedDocs = mergeConfluenceDocs([
         ...primaryBundle.confluenceDocs,
         ...restBundle.confluenceDocs
-      ]).slice(0, maxPerSource);
+      ])
+        .map((doc) => ({
+          doc,
+          score: scoreTextRelevance(
+            `${doc.title} ${doc.excerpt}`,
+            input.questionText,
+            input.category
+          )
+        }))
+        .sort((a, b) => b.score - a.score)
+        .map((entry) => entry.doc)
+        .slice(0, maxPerSource);
 
       const mergedRoadmap = dedupeByKey<RoadmapContextItem>(
         [...primaryBundle.roadmapItems, ...restBundle.roadmapItems],

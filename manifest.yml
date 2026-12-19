@@ -1,5 +1,10 @@
 app:
   id: ari:cloud:ecosystem::app/d1233d4f-b0d2-4980-9878-9272775dd704
+  compatibility:
+    jira:
+      required: true
+    confluence:
+      required: false
   runtime:
     name: nodejs22.x
   rovo:

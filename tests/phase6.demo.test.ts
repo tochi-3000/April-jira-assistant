@@ -541,6 +541,10 @@ describe('Phase 6: Manifest Scope & Privilege Boundary Enforcement', () => {
     expect(manifestText).toContain('read:page:confluence');
     expect(manifestText).toContain('write:page:confluence');
 
+    expect(manifestText).toMatch(
+      /compatibility:\s*\r?\n\s+jira:\s*\r?\n\s+required:\s*true\s*\r?\n\s+confluence:\s*\r?\n\s+required:\s*false/
+    );
+
     expect(manifestText).not.toMatch(/seed[_-]?demo/i);
   });
 });

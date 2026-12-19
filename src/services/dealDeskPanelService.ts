@@ -23,6 +23,7 @@ import {
 import { computeConfidenceScore } from '../domain/confidenceScorer';
 import { evaluateRoadmapConflicts } from '../domain/conflictEngine';
 import { serializeSanitizedCsv } from '../domain/csvSanitizer';
+import { trimAtWordBoundary } from '../providers/confluenceExcerpt';
 import { resilientContextProvider } from '../providers/resilientContextProvider';
 import {
   ContextBundle,
@@ -204,7 +205,7 @@ function buildDeterministicDraftFromBundle(
   if (bundle.confluenceDocs[0]) {
     const doc = bundle.confluenceDocs[0];
     const snippet = doc.excerpt.trim()
-      ? doc.excerpt.trim().slice(0, 260)
+      ? trimAtWordBoundary(doc.excerpt.trim(), 320)
       : `See authoritative documentation "${doc.title}".`;
     parts.push(`Per Confluence (${doc.title}): ${snippet}`);
   }
