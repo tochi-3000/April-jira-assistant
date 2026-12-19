@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { rovo } from '@forge/bridge';
-import { invokeResolver, triggerBase64Download } from './api';
+import { invokeResolver, openExternalUrl, triggerBase64Download } from './api';
 import { AuditTrailDrawer } from './components/AuditTrailDrawer';
 import { HeaderTelemetry } from './components/HeaderTelemetry';
 import { RfpReviewTable } from './components/RfpReviewTable';
@@ -11,6 +11,7 @@ import {
   FilterTab,
   ResolverResponse,
   RfpRunView,
+  SeedDemoScenarioPayload,
   WorkspacePayload,
   WorkspaceQuestionView
 } from './types';
@@ -63,6 +64,10 @@ export function App(): React.ReactElement {
   const [showDiagnostics, setShowDiagnostics] = useState<boolean>(false);
   const [diagnostics, setDiagnostics] = useState<DiagnosticResponse | null>(null);
   const [diagnosticsLoading, setDiagnosticsLoading] = useState<boolean>(false);
+
+  const [showSeedConfirm, setShowSeedConfirm] = useState<boolean>(false);
+  const [seedingDemo, setSeedingDemo] = useState<boolean>(false);
+  const [seedResult, setSeedResult] = useState<SeedDemoScenarioPayload | null>(null);
 
   const rovoPollRef = useRef<number | null>(null);
   const parsePollRef = useRef<number | null>(null);
@@ -149,6 +154,45 @@ export function App(): React.ReactElement {
       setSuccessBanner('Rovo finished drafting all pending RFP questions.');
     }
   }, [rovoPolling, workspace, stopRovoPolling]);
+
+  const handleConfirmSeedDemo = async () => {
+    setSeedingDemo(true);
+    setErrorBanner(null);
+    setSuccessBanner(null);
+    try {
+      const res = await invokeResolver<ResolverResponse<SeedDemoScenarioPayload>>(
+        'seedDemoScenario',
+        { confirm: true }
+      );
+      if (!res.ok) {
+        setErrorBanner(res.error);
+        return;
+      }
+      const payload: SeedDemoScenarioPayload = {
+        issueKey: res.issueKey,
+        run: res.run,
+        runDeduplicated: res.runDeduplicated,
+        confluencePages: res.confluencePages,
+        roadmapEpic: res.roadmapEpic,
+        warnings: res.warnings
+      };
+      setSeedResult(payload);
+      setShowSeedConfirm(false);
+      setSelectedRunId(res.run.id);
+      setSuccessBanner(
+        res.runDeduplicated
+          ? `Sample Deal Desk scenario already loaded on ${res.issueKey}; reused existing resources without duplicating data.`
+          : `Sample Deal Desk scenario loaded on ${res.issueKey}. Parsing 10-row Enterprise RFP CSV asynchronously...`
+      );
+      await loadWorkspace(res.run.id);
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : 'Failed to load sample Deal Desk scenario.'
+      );
+    } finally {
+      setSeedingDemo(false);
+    }
+  };
 
   const handleEnqueueAttachment = async (attachmentId: string) => {
     setUploading(true);
@@ -691,13 +735,119 @@ export function App(): React.ReactElement {
         </section>
       )}
 
+      {seedResult && (
+        <section className="dd-card dd-seed-summary" role="status">
+          <div className="dd-header-top" style={{ marginBottom: '6px' }}>
+            <strong>Sample Deal Desk Scenario Ready</strong>
+            <button
+              type="button"
+              className="dd-btn dd-btn-sm"
+              onClick={() => setSeedResult(null)}
+            >
+              Dismiss
+            </button>
+          </div>
+          <div className="dd-seed-links">
+            {seedResult.confluencePages.map((page) => (
+              <button
+                key={page.id}
+                type="button"
+                className="dd-chip"
+                onClick={() => void openExternalUrl(page.url)}
+                title={`Open Confluence page (${page.status})`}
+              >
+                Confluence ({page.status}): {page.title}
+              </button>
+            ))}
+            {seedResult.roadmapEpic && (
+              <button
+                key={seedResult.roadmapEpic.key}
+                type="button"
+                className="dd-chip dd-chip-danger"
+                onClick={() => void openExternalUrl(seedResult.roadmapEpic!.url)}
+                title={`Open conflicting roadmap item (${seedResult.roadmapEpic.status})`}
+              >
+                Jira Roadmap ({seedResult.roadmapEpic.status}): {seedResult.roadmapEpic.key}
+                {seedResult.roadmapEpic.dueDate
+                  ? ` · due ${seedResult.roadmapEpic.dueDate} vs buyer ${seedResult.roadmapEpic.buyerSsoTargetDate}`
+                  : ` · buyer target ${seedResult.roadmapEpic.buyerSsoTargetDate}`}
+              </button>
+            )}
+          </div>
+          {seedResult.warnings.length > 0 && (
+            <ul className="dd-seed-warnings">
+              {seedResult.warnings.map((warning, idx) => (
+                <li key={idx}>{warning}</li>
+              ))}
+            </ul>
+          )}
+        </section>
+      )}
+
       {workspace && !workspace.activeRun && (
-        <section className="dd-card" style={{ textAlign: 'center', padding: '24px' }}>
+        <section className="dd-card dd-empty-state">
           <strong>No RFP questionnaire parsed on {workspace.issueKey} yet.</strong>
-          <div style={{ marginTop: '6px', opacity: 0.8 }}>
+          <div className="dd-subtitle" style={{ marginTop: '6px', maxWidth: '640px', marginInline: 'auto' }}>
             Upload a <code>.csv</code> or <code>.xlsx</code> questionnaire above (or pick an existing
             Jira attachment) to start grounding answers with Confluence, Loom, and Jira Roadmap data.
           </div>
+
+          <div className="dd-empty-actions">
+            <button
+              type="button"
+              className="dd-btn dd-btn-primary"
+              disabled={seedingDemo || uploading}
+              onClick={() => setShowSeedConfirm((prev) => !prev)}
+            >
+              {seedingDemo ? 'Loading Sample Scenario...' : 'Load Sample Deal Desk Scenario'}
+            </button>
+          </div>
+
+          {showSeedConfirm && (
+            <div className="dd-confirm-box" role="region" aria-label="Confirm demo scenario provisioning">
+              <div style={{ fontWeight: 700, marginBottom: '6px' }}>
+                Confirm idempotent sample setup on <code>{workspace.issueKey}</code>
+              </div>
+              <div style={{ fontSize: '12px', marginBottom: '8px' }}>
+                This provisions realistic evaluation data under your user permissions (safe to re-run
+                without creating duplicates):
+              </div>
+              <ul className="dd-confirm-list">
+                <li>
+                  <strong>2 Confluence Security &amp; Architecture pages</strong> (SOC 2 / Encryption /
+                  BCDR stale-policy edge case &amp; EU Data Residency / AI Governance).
+                </li>
+                <li>
+                  <strong>1 Conflicting Jira Roadmap Epic</strong> (<code>Enterprise SSO v2</code>{' '}
+                  scheduled 90 days past the buyer&apos;s SSO target date and linked to{' '}
+                  <code>{workspace.issueKey}</code>).
+                </li>
+                <li>
+                  <strong>10-row Enterprise RFP CSV</strong> attached to{' '}
+                  <code>{workspace.issueKey}</code> (high-confidence answers, +90d/+75d date conflicts,
+                  stale policy, net-new legal escalation, prompt-injection &amp; formula-injection rows).
+                </li>
+              </ul>
+              <div className="dd-actions-row" style={{ marginTop: '10px', justifyContent: 'center' }}>
+                <button
+                  type="button"
+                  className="dd-btn dd-btn-primary dd-btn-sm"
+                  disabled={seedingDemo}
+                  onClick={() => void handleConfirmSeedDemo()}
+                >
+                  {seedingDemo ? 'Provisioning...' : 'Confirm & Load Sample Scenario'}
+                </button>
+                <button
+                  type="button"
+                  className="dd-btn dd-btn-sm"
+                  disabled={seedingDemo}
+                  onClick={() => setShowSeedConfirm(false)}
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
         </section>
       )}
 

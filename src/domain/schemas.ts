@@ -285,6 +285,17 @@ export const GetAuditTrailInputSchema = z.object({
 
 export type GetAuditTrailInput = z.infer<typeof GetAuditTrailInputSchema>;
 
+export const SeedDemoScenarioInputSchema = z.object({
+  issueKey: IssueKeySchema.optional(),
+  confirm: z.literal(true, {
+    errorMap: () => ({
+      message: 'Explicit confirmation (confirm: true) is required to load the sample scenario.'
+    })
+  })
+});
+
+export type SeedDemoScenarioInput = z.infer<typeof SeedDemoScenarioInputSchema>;
+
 export type ProbeStatus = 'OK' | 'DEGRADED' | 'ERROR';
 
 export interface JiraProbeResult {

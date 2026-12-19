@@ -129,3 +129,30 @@ export interface WorkspacePayload {
   questions: WorkspaceQuestionView[];
   summary: WorkspaceSummaryCounters;
 }
+
+export interface SeededConfluencePageView {
+  id: string;
+  title: string;
+  url: string;
+  status: 'created' | 'reused';
+}
+
+export interface SeededRoadmapEpicView {
+  id: string | null;
+  key: string;
+  summary: string;
+  url: string;
+  dueDate: string | null;
+  buyerSsoTargetDate: string;
+  linkedToIssue: boolean;
+  status: 'created' | 'reused';
+}
+
+export interface SeedDemoScenarioPayload {
+  issueKey: string;
+  run: RfpRunView;
+  runDeduplicated: boolean;
+  confluencePages: SeededConfluencePageView[];
+  roadmapEpic: SeededRoadmapEpicView | null;
+  warnings: string[];
+}

@@ -35,6 +35,7 @@ import {
   Phase0DiagnosticResult,
   ResyncLoomAnswerInputSchema,
   RunDeterministicScanInputSchema,
+  SeedDemoScenarioInputSchema,
   UpdateDraftRowInputSchema,
   UploadAndEnqueueRfpInputSchema
 } from './domain/schemas';
@@ -50,6 +51,7 @@ import {
   runDeterministicFallbackScan,
   updateDraftRowHuman
 } from './services/dealDeskPanelService';
+import { seedDemoScenario } from './services/demoSeederService';
 import {
   enqueueExistingAttachment,
   EnqueueRfpResult,
@@ -661,6 +663,37 @@ resolver.define('getAuditTrail', async ({ payload, context }) => {
     limit: parsed.data.limit,
     offset: parsed.data.offset
   });
+});
+
+// UI-only demo seeder resolver (never exposed as a Rovo action or MCP tool)
+resolver.define('seedDemoScenario', async ({ payload, context }) => {
+  const parsed = SeedDemoScenarioInputSchema.safeParse(payload ?? {});
+  if (!parsed.success) {
+    return {
+      ok: false,
+      errorCode: 'INVALID_INPUT',
+      error: parsed.error.issues.map((i) => i.message).join('; ')
+    };
+  }
+  const issueKey = resolveResolverIssueKey(parsed.data.issueKey, context.extension);
+  const accountId = resolveResolverAccountId(context.accountId);
+  if (!issueKey || !accountId) {
+    return {
+      ok: false,
+      errorCode: 'UNAUTHENTICATED_OR_MISSING_CONTEXT',
+      error: 'Valid Jira issueKey and authenticated user context are required.'
+    };
+  }
+  try {
+    return await seedDemoScenario({ issueKey, accountId });
+  } catch (error) {
+    logger.error('resolver_seed_demo_scenario_failed', { issueKey, error });
+    return {
+      ok: false,
+      errorCode: 'INTERNAL_ERROR',
+      error: 'Failed to load sample Deal Desk scenario.'
+    };
+  }
 });
 
 export const panelResolverHandler = resolver.getDefinitions();
