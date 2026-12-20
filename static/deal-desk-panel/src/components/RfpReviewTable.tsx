@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { formatTimestampSec, openExternalUrl } from '../api';
 import {
   FilterTab,
@@ -37,6 +37,57 @@ function getStatusClass(status: WorkspaceQuestionView['status']): string {
   if (status === 'ESCALATED') return 'dd-tag dd-tag-escalated';
   if (status === 'DRAFTED') return 'dd-tag dd-tag-medium';
   return 'dd-tag';
+}
+
+function AutoResizeTextarea({
+  value,
+  disabled,
+  placeholder,
+  onChange
+}: {
+  value: string;
+  disabled: boolean;
+  placeholder: string;
+  onChange: (value: string) => void;
+}) {
+  const ref = useRef<HTMLTextAreaElement | null>(null);
+
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+
+    const adjustHeight = () => {
+      el.style.height = 'auto';
+      el.style.height = `${Math.max(88, Math.min(el.scrollHeight + 4, 360))}px`;
+    };
+
+    adjustHeight();
+
+    if (typeof ResizeObserver === 'undefined') {
+      return undefined;
+    }
+
+    let lastWidth = el.clientWidth;
+    const observer = new ResizeObserver(() => {
+      if (el.clientWidth !== lastWidth) {
+        lastWidth = el.clientWidth;
+        adjustHeight();
+      }
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [value]);
+
+  return (
+    <textarea
+      ref={ref}
+      className="dd-textarea"
+      value={value}
+      disabled={disabled}
+      placeholder={placeholder}
+      onChange={(e) => onChange(e.target.value)}
+    />
+  );
 }
 
 function CitationChip({ citation }: { citation: RfpCitationView }) {
@@ -268,13 +319,11 @@ export function RfpReviewTable({
               )}
 
               <div>
-                <textarea
-                  className="dd-textarea"
+                <AutoResizeTextarea
                   value={currentText}
                   disabled={isBusy}
                   placeholder="Draft answer pending — click 'Draft Pending with Rovo' or write an answer here..."
-                  onChange={(e) => {
-                    const value = e.target.value;
+                  onChange={(value) => {
                     const serverValue = q.draft_answer ?? '';
                     setDraftEdits((prev) => {
                       if (value === serverValue) {

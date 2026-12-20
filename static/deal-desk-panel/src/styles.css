@@ -194,10 +194,11 @@ body {
 
 .dd-textarea {
   width: 100%;
-  padding: 7px 9px;
+  padding: 8px 10px;
   resize: vertical;
-  min-height: 66px;
-  line-height: 1.4;
+  min-height: 88px;
+  overflow-y: auto;
+  line-height: 1.48;
 }
 
 .dd-banner {
